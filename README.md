@@ -129,3 +129,15 @@ face/
 
 - **Email:** [purn872008@gmail.com](mailto:purn872008@gmail.com)
 - **LinkedIn:** [www.linkedin.com/in/purn-vadodariya](https://www.linkedin.com/in/purn-vadodariya)
+
+---
+
+## Software Details & License
+
+- **Software Name:** `Markush_Vision`
+- **Version:** `0.1.0`
+- **Developer:** Purn Vadodariya ([purn872008@gmail.com](mailto:purn872008@gmail.com))
+- **Repository:** [https://github.com/purn9954/Markush_Vision](https://github.com/purn9954/Markush_Vision)
+- **License:** Proprietary — All Rights Reserved. See [`LICENSE`](LICENSE) for full terms.
+
+> **Notice:** `Markush_Vision` is **not open source software** and **not public domain**. Copyright (c) 2026 Purn Vadodariya. All rights reserved.

@@ -2,7 +2,10 @@
 name = "face-recognition-backend"
 version = "0.1.0"
 edition = "2021"
-description = "Rust backend for face detection, recognition, and person profiling using ONNX Runtime, PostgreSQL, and Qdrant"
+authors = ["Purn Vadodariya <purn872008@gmail.com>"]
+description = "Markush_Vision Rust backend for face detection, recognition, and person profiling using ONNX Runtime, PostgreSQL, and Qdrant"
+license-file = "LICENSE"
+publish = false
 
 [dependencies]
 # Async runtime & web framework

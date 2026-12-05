@@ -1,0 +1,576 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import {
+  DuplicateSuggestion,
+  PersonRecord,
+  deletePerson,
+  listPersons,
+  mergePersons,
+  storageUrl,
+  suggestDuplicates,
+} from "../api";
+import { SkeletonGrid } from "../components/SkeletonGrid";
+import { useUi } from "../components/ToastContext";
+
+type FilterMode = "all" | "named" | "unnamed" | "with_bio";
+type SortMode = "recent" | "appearances" | "name";
+
+export function PersonsPage({ userId }: { userId: string }) {
+  const { notify, setGlobalLoading } = useUi();
+  const [persons, setPersons] = useState<PersonRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<FilterMode>("all");
+  const [sort, setSort] = useState<SortMode>("recent");
+  const [view, setView] = useState<"grid" | "list">("grid");
+  const [draggedId, setDraggedId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [scanningDupes, setScanningDupes] = useState(false);
+  const [suggestions, setSuggestions] = useState<DuplicateSuggestion[] | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  const PAGE_SIZE = 200;
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setGlobalLoading(true);
+    setError(null);
+    try {
+      const data = await listPersons(userId, undefined, PAGE_SIZE, 0);
+      setPersons(data);
+      setHasMore(data.length === PAGE_SIZE);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoading(false);
+      setGlobalLoading(false);
+    }
+  }, [userId, setGlobalLoading]);
+
+  async function loadMore() {
+    setLoadingMore(true);
+    try {
+      const next = await listPersons(userId, undefined, PAGE_SIZE, persons.length);
+      setPersons((prev) => [...prev, ...next]);
+      setHasMore(next.length === PAGE_SIZE);
+    } catch (e) {
+      notify((e as Error).message, "err");
+    } finally {
+      setLoadingMore(false);
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const filtered = useMemo(() => {
+    let list = [...persons];
+    if (filter === "named") list = list.filter((p) => Boolean(p.name));
+    if (filter === "unnamed") list = list.filter((p) => !p.name);
+    if (filter === "with_bio") list = list.filter((p) => Boolean(p.bio));
+
+    if (sort === "appearances") {
+      list.sort((a, b) => b.face_count - a.face_count);
+    } else if (sort === "name") {
+      list.sort((a, b) => (a.name ?? "zzz").localeCompare(b.name ?? "zzz"));
+    }
+    return list;
+  }, [persons, filter, sort]);
+
+  async function handleDeletePerson(e: React.MouseEvent, person: PersonRecord) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!window.confirm(`Delete "${person.name ?? "Unnamed Person"}" and all their face crops?`)) {
+      return;
+    }
+    try {
+      await deletePerson(userId, person.id);
+      setPersons((prev) => prev.filter((p) => p.id !== person.id));
+      notify("Person profile deleted", "ok");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    }
+  }
+
+  async function handleDropMerge(e: React.DragEvent, mainPerson: PersonRecord) {
+    e.preventDefault();
+    setDragOverId(null);
+    const childId = draggedId || e.dataTransfer.getData("text/plain");
+    setDraggedId(null);
+    if (!childId || childId === mainPerson.id) return;
+
+    const child = persons.find((p) => p.id === childId);
+    try {
+      await mergePersons(userId, mainPerson.id, childId);
+      setPersons((prev) =>
+        prev
+          .filter((p) => p.id !== childId)
+          .map((p) =>
+            p.id === mainPerson.id
+              ? { ...p, face_count: p.face_count + (child?.face_count ?? 0) }
+              : p
+          )
+      );
+      notify(
+        `Linked into "${mainPerson.name ?? "Main Profile"}". All faces are now inside this profile.`,
+        "ok"
+      );
+    } catch (err) {
+      notify((err as Error).message, "err");
+    }
+  }
+
+  async function handleFindDuplicates() {
+    setScanningDupes(true);
+    setGlobalLoading(true);
+    try {
+      const found = await suggestDuplicates(userId);
+      setSuggestions(found);
+      notify(
+        found.length === 0
+          ? "No borderline duplicate profiles found"
+          : `Found ${found.length} possible duplicate pair(s)`,
+        "info"
+      );
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setScanningDupes(false);
+      setGlobalLoading(false);
+    }
+  }
+
+  async function handleAcceptDuplicate(s: DuplicateSuggestion) {
+    try {
+      await mergePersons(userId, s.person_a.id, s.person_b.id);
+      setPersons((prev) =>
+        prev
+          .filter((p) => p.id !== s.person_b.id)
+          .map((p) =>
+            p.id === s.person_a.id
+              ? { ...p, face_count: p.face_count + s.person_b.face_count }
+              : p
+          )
+      );
+      setSuggestions((prev) =>
+        prev
+          ? prev.filter(
+              (x) =>
+                x.person_a.id !== s.person_b.id &&
+                x.person_b.id !== s.person_b.id
+            )
+          : null
+      );
+      notify("Merged into same person profile!", "ok");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    }
+  }
+
+  function toggleSelect(e: React.MouseEvent, id: string) {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
+
+  async function handleBulkMerge() {
+    if (selectedIds.length < 2) return;
+    setBulkBusy(true);
+    const [mainId, ...childIds] = selectedIds;
+    try {
+      for (const cid of childIds) {
+        await mergePersons(userId, mainId, cid);
+      }
+      const addedFaces = persons
+        .filter((p) => childIds.includes(p.id))
+        .reduce((acc, p) => acc + p.face_count, 0);
+      setPersons((prev) =>
+        prev
+          .filter((p) => !childIds.includes(p.id))
+          .map((p) => (p.id === mainId ? { ...p, face_count: p.face_count + addedFaces } : p))
+      );
+      setSelectedIds([]);
+      notify(`Merged ${selectedIds.length} profiles into one!`, "ok");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function handleBulkDelete() {
+    if (selectedIds.length === 0) return;
+    if (!window.confirm(`Delete ${selectedIds.length} selected person profile(s)?`)) return;
+    setBulkBusy(true);
+    try {
+      for (const id of selectedIds) {
+        await deletePerson(userId, id);
+      }
+      setPersons((prev) => prev.filter((p) => !selectedIds.includes(p.id)));
+      setSelectedIds([]);
+      notify(`Deleted ${selectedIds.length} profile(s)`, "ok");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  return (
+    <div>
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: 12,
+          justifyContent: "space-between",
+          alignItems: "center",
+          marginBottom: 16,
+        }}
+      >
+        <div>
+          <h2 style={{ margin: 0 }}>Person Data &amp; Past Details</h2>
+          <p style={{ color: "var(--muted)", margin: "4px 0 0", fontSize: "0.88rem" }}>
+            Drag &amp; drop one person card onto another to link/merge them — linked profiles hide
+            from this list and all their faces appear inside the main profile.
+          </p>
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+          <button
+            className="btn btn-secondary"
+            onClick={() => void handleFindDuplicates()}
+            disabled={scanningDupes}
+          >
+            {scanningDupes ? "Scanning Qdrant..." : "Find Possible Duplicates"}
+          </button>
+          <button className="btn btn-secondary" onClick={() => void load()}>
+            Refresh
+          </button>
+          <Link to="/persons/new" className="btn">
+            + Create Person (Optional)
+          </Link>
+        </div>
+      </div>
+
+      {suggestions && (
+        <div className="card" style={{ borderColor: "rgba(59, 130, 246, 0.45)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+            <h3 style={{ margin: 0 }}>Possible Same Person ({suggestions.length})</h3>
+            <button className="btn btn-secondary" onClick={() => setSuggestions(null)}>
+              Close
+            </button>
+          </div>
+          {suggestions.length === 0 ? (
+            <div style={{ color: "var(--muted)", fontSize: "0.86rem" }}>
+              No borderline duplicate pairs found between 35% and 48% similarity.
+            </div>
+          ) : (
+            <div style={{ display: "grid", gap: 10 }}>
+              {suggestions.map((s) => (
+                <div
+                  key={`${s.person_a.id}-${s.person_b.id}`}
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: 12,
+                    borderRadius: 12,
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <img
+                      src={storageUrl(s.person_a.primary_face_path)}
+                      alt=""
+                      style={{ width: 52, height: 52, borderRadius: 10, objectFit: "cover" }}
+                    />
+                    <span style={{ fontWeight: 700, color: "var(--accent)" }}>↔</span>
+                    <img
+                      src={storageUrl(s.person_b.primary_face_path)}
+                      alt=""
+                      style={{ width: 52, height: 52, borderRadius: 10, objectFit: "cover" }}
+                    />
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>
+                        {s.person_a.name ?? "Unnamed"} &amp; {s.person_b.name ?? "Unnamed"}
+                      </div>
+                      <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>
+                        Similarity {(s.similarity * 100).toFixed(1)}% ·{" "}
+                        {s.person_a.face_count} + {s.person_b.face_count} faces
+                      </div>
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button className="btn" onClick={() => void handleAcceptDuplicate(s)}>
+                      Merge (Same Person)
+                    </button>
+                    <button
+                      className="btn btn-secondary"
+                      onClick={() =>
+                        setSuggestions((prev) =>
+                          prev
+                            ? prev.filter(
+                                (x) =>
+                                  !(
+                                    x.person_a.id === s.person_a.id &&
+                                    x.person_b.id === s.person_b.id
+                                  )
+                              )
+                            : null
+                        )
+                      }
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Filter & Sort Toolbar */}
+      <div
+        className="card"
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: 12,
+          alignItems: "center",
+          justifyContent: "space-between",
+          padding: "12px 16px",
+        }}
+      >
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          {(
+            [
+              ["all", "All"],
+              ["named", "Named"],
+              ["unnamed", "Unnamed"],
+              ["with_bio", "Has Past Details"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              className={`btn ${filter === key ? "" : "btn-secondary"}`}
+              style={{ padding: "6px 12px", fontSize: "0.8rem" }}
+              onClick={() => setFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <select
+            className="select"
+            style={{ width: 165, padding: "7px 10px" }}
+            value={sort}
+            onChange={(e) => setSort(e.target.value as SortMode)}
+          >
+            <option value="recent">Sort: Most Recent</option>
+            <option value="appearances">Sort: Appearances</option>
+            <option value="name">Sort: Name A–Z</option>
+          </select>
+          <button
+            className="btn btn-secondary"
+            style={{ padding: "7px 12px" }}
+            onClick={() => setView(view === "grid" ? "list" : "grid")}
+          >
+            {view === "grid" ? "List" : "Grid"}
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="error-banner">{error}</div>}
+
+      {loading ? (
+        <SkeletonGrid count={8} />
+      ) : filtered.length === 0 ? (
+        <div className="card" style={{ color: "var(--muted)" }}>
+          No person profiles match this filter.
+        </div>
+      ) : view === "grid" ? (
+        <div className="grid">
+          {filtered.map((p) => {
+            const isChecked = selectedIds.includes(p.id);
+            return (
+              <div key={p.id} className="card-select-wrap">
+                <button
+                  type="button"
+                  className={`card-checkbox ${isChecked ? "checked" : ""}`}
+                  onClick={(e) => toggleSelect(e, p.id)}
+                  title="Select profile"
+                >
+                  {isChecked ? "✓" : ""}
+                </button>
+                <Link
+                  to={`/persons/${p.id}`}
+                  className={`person-card ${dragOverId === p.id ? "drag-over" : ""}`}
+                  draggable
+                  onDragStart={(e) => {
+                    setDraggedId(p.id);
+                    e.dataTransfer.setData("text/plain", p.id);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedId(null);
+                    setDragOverId(null);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (draggedId && draggedId !== p.id) {
+                      setDragOverId(p.id);
+                    }
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverId === p.id) setDragOverId(null);
+                  }}
+                  onDrop={(e) => void handleDropMerge(e, p)}
+                >
+                  {p.primary_face_path ? (
+                    <img src={storageUrl(p.primary_face_path)} alt={p.name ?? "Unknown"} />
+                  ) : (
+                    <div className="person-placeholder">No photo</div>
+                  )}
+                  <div className="person-meta">
+                    <div className="person-name">{p.name ?? "Unnamed Person"}</div>
+                    <div className="person-sub">
+                      {p.face_count} {p.face_count === 1 ? "appearance" : "appearances"}
+                      {p.location ? ` · ${p.location}` : ""}
+                    </div>
+                    {p.tags.length > 0 && (
+                      <div className="tag-row">
+                        {p.tags.slice(0, 3).map((t) => (
+                          <span key={t} className="tag">
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <div style={{ marginTop: 10 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "4px 10px", fontSize: "0.75rem", color: "#fca5a5" }}
+                        onClick={(e) => void handleDeletePerson(e, p)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                </Link>
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="card" style={{ padding: 0, overflow: "hidden" }}>
+          {filtered.map((p) => (
+            <Link
+              key={p.id}
+              to={`/persons/${p.id}`}
+              draggable
+              onDragStart={(e) => {
+                setDraggedId(p.id);
+                e.dataTransfer.setData("text/plain", p.id);
+              }}
+              onDragEnd={() => {
+                setDraggedId(null);
+                setDragOverId(null);
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (draggedId && draggedId !== p.id) {
+                  setDragOverId(p.id);
+                }
+              }}
+              onDragLeave={() => {
+                if (dragOverId === p.id) setDragOverId(null);
+              }}
+              onDrop={(e) => void handleDropMerge(e, p)}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 14,
+                padding: "12px 16px",
+                borderBottom: "1px solid var(--border)",
+                background: dragOverId === p.id ? "rgba(34, 197, 94, 0.14)" : undefined,
+              }}
+            >
+              {p.primary_face_path ? (
+                <img
+                  src={storageUrl(p.primary_face_path)}
+                  alt={p.name ?? "Unknown"}
+                  style={{ width: 52, height: 52, borderRadius: 10, objectFit: "cover" }}
+                />
+              ) : (
+                <div
+                  className="person-placeholder"
+                  style={{ width: 52, height: 52, borderRadius: 10, fontSize: "0.7rem" }}
+                >
+                  N/A
+                </div>
+              )}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontWeight: 600 }}>{p.name ?? "Unnamed Person"}</div>
+                <div style={{ fontSize: "0.8rem", color: "var(--muted)" }}>
+                  {p.location || p.occupation || "No location/occupation"} · {p.face_count} appearances
+                </div>
+              </div>
+              <span className="badge">{p.bio ? "Has Past Details" : "Add Past"}</span>
+            </Link>
+          ))}
+        </div>
+      )}
+
+      {hasMore && (
+        <div style={{ textAlign: "center", marginTop: 20 }}>
+          <button className="btn btn-secondary" onClick={() => void loadMore()} disabled={loadingMore}>
+            {loadingMore ? "Loading more..." : "Load More Profiles"}
+          </button>
+        </div>
+      )}
+
+      {selectedIds.length > 0 && (
+        <div className="bulk-bar">
+          <span style={{ fontWeight: 700, fontSize: "0.9rem" }}>
+            {selectedIds.length} selected
+          </span>
+          {selectedIds.length >= 2 && (
+            <button
+              className="btn"
+              disabled={bulkBusy}
+              onClick={() => void handleBulkMerge()}
+            >
+              Merge Selected into One
+            </button>
+          )}
+          <button
+            className="btn btn-secondary"
+            style={{ color: "#fca5a5" }}
+            disabled={bulkBusy}
+            onClick={() => void handleBulkDelete()}
+          >
+            Delete Selected
+          </button>
+          <button
+            className="btn btn-secondary"
+            onClick={() => setSelectedIds([])}
+          >
+            Clear
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

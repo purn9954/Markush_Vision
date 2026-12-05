@@ -1,0 +1,108 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: face_postgres
+    environment:
+      POSTGRES_USER: face_user
+      POSTGRES_PASSWORD: face_pass
+      POSTGRES_DB: face_db
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U face_user -d face_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    container_name: face_pgbouncer
+    environment:
+      DB_USER: face_user
+      DB_PASSWORD: face_pass
+      DB_HOST: postgres
+      DB_NAME: face_db
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      MAX_CLIENT_CONN: 1000
+      DEFAULT_POOL_SIZE: 50
+    ports:
+      - "6432:5432"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: face_qdrant
+    ports:
+      - "6333:6333" # REST
+      - "6334:6334" # gRPC (used by Rust backend)
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  redis:
+    image: redis:7-alpine
+    container_name: face_redis
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: face_backend
+    restart: unless-stopped
+    environment:
+      SERVER_HOST: 0.0.0.0
+      SERVER_PORT: 8080
+      MAX_UPLOAD_SIZE_MB: 500
+      DATABASE_URL: postgres://face_user:face_pass@pgbouncer:5432/face_db
+      DB_MAX_CONNECTIONS: 50
+      QDRANT_URL: http://qdrant:6334
+      QDRANT_COLLECTION: face_embeddings
+      STORAGE_ROOT: /app/data/storage
+      DETECTOR_MODEL_PATH: /app/models/det_10g.onnx
+      EMBEDDER_MODEL_PATH: /app/models/glintr100.onnx
+      FACE_DET_THRESHOLD: 0.45
+      FACE_NMS_THRESHOLD: 0.40
+      FACE_MATCH_THRESHOLD: 0.45
+      MIN_FACE_SIZE_PX: 12
+      VIDEO_SAMPLE_FPS: 1.0
+      VIDEO_INTRA_DEDUP_THRESHOLD: 0.70
+      WORKER_CONCURRENCY: 4
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./models:/app/models:ro
+      - ./data/storage:/app/data/storage
+      - /home/purn:/home/purn:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      qdrant:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: face_frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+      - "3443:443"
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  redis_data:

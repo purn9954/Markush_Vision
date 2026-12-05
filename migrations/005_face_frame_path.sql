@@ -1,0 +1,3 @@
+ALTER TABLE faces
+    ADD COLUMN IF NOT EXISTS frame_path TEXT;
+

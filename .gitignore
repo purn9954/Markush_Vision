@@ -1,0 +1,16 @@
+# Rust build artifacts
+/target/
+
+# Node / Frontend artifacts
+/frontend/node_modules/
+/frontend/dist/
+
+# Local environment & TLS keys
+.env
+/frontend/certs/*.pem
+
+# Local media storage & database data
+/data/
+
+# Large ONNX models (>100MB; see models/README.md)
+/models/*.onnx

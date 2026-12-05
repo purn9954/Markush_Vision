@@ -1,0 +1,3 @@
+ALTER TABLE faces
+    ADD COLUMN IF NOT EXISTS quality_score REAL NOT NULL DEFAULT 0.0;
+

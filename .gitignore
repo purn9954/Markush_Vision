@@ -11,6 +11,7 @@
 
 # Local media storage & database data
 /data/
+/download_dataset/
 
 # Large ONNX models (>100MB; see models/README.md)
 /models/*.onnx

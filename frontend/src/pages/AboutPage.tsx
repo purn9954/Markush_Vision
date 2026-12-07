@@ -1,7 +1,7 @@
 export function AboutPage() {
   return (
     <div>
-      <div className="card" style={{ borderColor: "rgba(59, 130, 246, 0.45)" }}>
+      <div className="card panel-accent">
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 16, alignItems: "center" }}>
           <div>
             <h2 style={{ margin: 0, fontSize: "1.55rem", display: "flex", alignItems: "center", gap: 10 }}>
@@ -20,15 +20,8 @@ export function AboutPage() {
       </div>
 
       {/* Architect & Engineer Profile */}
-      <div
-        className="card"
-        style={{
-          background:
-            "linear-gradient(135deg, rgba(59, 130, 246, 0.14), rgba(139, 92, 246, 0.12))",
-          borderColor: "rgba(139, 92, 246, 0.4)",
-        }}
-      >
-        <div style={{ fontSize: "0.78rem", color: "#93c5fd", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em" }}>
+      <div className="card panel-accent">
+        <div className="mono" style={{ fontSize: "0.74rem", color: "var(--accent-bright)", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em" }}>
           Project Creator &amp; Lead Engineer
         </div>
         <h3 style={{ margin: "6px 0 4px", fontSize: "1.3rem" }}>

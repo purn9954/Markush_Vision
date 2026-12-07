@@ -50,6 +50,9 @@ export interface FaceRecord {
 export interface SearchFaceResult {
   bbox: [number, number, number, number];
   det_confidence: number;
+  quality_score?: number;
+  frame_timestamp_ms?: number | null;
+  crop_data_url?: string | null;
   matches: Array<{
     similarity: number;
     person: PersonRecord;
@@ -325,7 +328,12 @@ export async function commitStagedMedia(
   userId: string,
   stagingId: string,
   selectedIndices: number[]
-): Promise<{ saved_faces: number; discarded: boolean }> {
+): Promise<{
+  media_id?: string;
+  saved_faces: number;
+  saved_persons?: Array<{ index: number; person_id: string }>;
+  discarded: boolean;
+}> {
   return apiFetch("/api/v1/media/commit-staged", userId, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -375,7 +383,11 @@ export async function setPrimaryAvatar(
 export async function searchByFace(
   userId: string,
   file: File
-): Promise<{ faces: SearchFaceResult[] }> {
+): Promise<{
+  media_type?: "image" | "video";
+  frames_analyzed?: number;
+  faces: SearchFaceResult[];
+}> {
   const form = new FormData();
   form.append("file", file);
   return apiFetch("/api/v1/search/face", userId, { method: "POST", body: form });

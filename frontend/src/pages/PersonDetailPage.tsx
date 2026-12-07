@@ -13,7 +13,9 @@ import {
   unlinkPerson,
   updatePersonDetails,
 } from "../api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { MediaViewerModal, formatVideoTimestamp } from "../components/MediaViewerModal";
+import { RelationshipGraph } from "../components/RelationshipGraph";
 import { useUi } from "../components/ToastContext";
 
 export function PersonDetailPage({ userId }: { userId: string }) {
@@ -30,6 +32,11 @@ export function PersonDetailPage({ userId }: { userId: string }) {
   const [linking, setLinking] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: "person" }
+    | { kind: "face"; faceId: string }
+    | null
+  >(null);
   const [error, setError] = useState<string | null>(null);
 
   const [name, setName] = useState("");
@@ -96,31 +103,42 @@ export function PersonDetailPage({ userId }: { userId: string }) {
     notify("Copied Person ID to clipboard", "info");
   }
 
-  async function handleDeletePerson() {
+  function handleDeletePerson() {
     if (!person) return;
-    if (!window.confirm(`Delete "${person.name ?? "Unnamed Person"}" and all detected faces?`)) {
-      return;
-    }
-    try {
-      await deletePerson(userId, person.id);
-      notify("Person profile deleted", "ok");
-      navigate("/persons");
-    } catch (err) {
-      notify((err as Error).message, "err");
-    }
+    setConfirmAction({ kind: "person" });
   }
 
-  async function handleDeleteFace(faceId: string) {
-    if (!window.confirm("Delete this face appearance?")) return;
-    try {
-      await deleteFace(userId, faceId);
-      setFaces((prev) => prev.filter((f) => f.id !== faceId));
-      setPerson((prev) =>
-        prev ? { ...prev, face_count: Math.max(0, prev.face_count - 1) } : prev
-      );
-      notify("Face appearance deleted", "ok");
-    } catch (err) {
-      notify((err as Error).message, "err");
+  function handleDeleteFace(faceId: string) {
+    setConfirmAction({ kind: "face", faceId });
+  }
+
+  async function executeConfirmAction() {
+    if (!confirmAction) return;
+    if (confirmAction.kind === "person" && person) {
+      setConfirmAction(null);
+      try {
+        await deletePerson(userId, person.id);
+        notify("Person profile deleted", "ok");
+        navigate("/persons");
+      } catch (err) {
+        notify((err as Error).message, "err");
+      }
+      return;
+    }
+
+    if (confirmAction.kind === "face") {
+      const faceId = confirmAction.faceId;
+      setConfirmAction(null);
+      try {
+        await deleteFace(userId, faceId);
+        setFaces((prev) => prev.filter((f) => f.id !== faceId));
+        setPerson((prev) =>
+          prev ? { ...prev, face_count: Math.max(0, prev.face_count - 1) } : prev
+        );
+        notify("Face appearance deleted", "ok");
+      } catch (err) {
+        notify((err as Error).message, "err");
+      }
     }
   }
 
@@ -204,6 +222,18 @@ export function PersonDetailPage({ userId }: { userId: string }) {
 
   return (
     <div>
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction?.kind === "person" ? "Delete Person Dossier?" : "Delete Face Appearance?"}
+        message={
+          confirmAction?.kind === "person"
+            ? `Delete "${person.name ?? "Unnamed Person"}" and all detected faces permanently?`
+            : "Delete this face appearance and its Qdrant vector embedding?"
+        }
+        confirmLabel="Delete"
+        onConfirm={() => void executeConfirmAction()}
+        onCancel={() => setConfirmAction(null)}
+      />
       <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 14 }}>
         <Link to="/persons" style={{ color: "var(--accent)", fontSize: "0.9rem" }}>
           ← Back to Person Data
@@ -350,7 +380,9 @@ export function PersonDetailPage({ userId }: { userId: string }) {
             No linked profiles yet. Use "Copy ID" on another person profile and paste it here.
           </div>
         ) : (
-          <div className="grid">
+          <>
+            <RelationshipGraph centerName={person.name ?? "Subject"} links={links} />
+            <div className="grid">
             {links.map((l) => (
               <div key={l.linked_person_id} className="person-card">
                 <Link to={`/persons/${l.linked_person_id}`}>
@@ -380,7 +412,8 @@ export function PersonDetailPage({ userId }: { userId: string }) {
                 </div>
               </div>
             ))}
-          </div>
+            </div>
+          </>
         )}
       </div>
 

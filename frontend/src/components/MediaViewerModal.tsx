@@ -171,26 +171,39 @@ export function MediaViewerModal({
                 <button
                   className="btn btn-secondary"
                   onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(2))))}
+                  title="Zoom out"
                 >
                   −
                 </button>
                 <button
                   className="btn btn-secondary"
                   onClick={() => setZoom((z) => Math.min(5, Number((z + 0.5).toFixed(2))))}
+                  title="Zoom in"
                 >
                   +
                 </button>
-                {zoom > 1 && (
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => {
-                      setZoom(1);
-                      setPan({ x: 0, y: 0 });
-                    }}
-                  >
-                    Reset
-                  </button>
-                )}
+                <button
+                  className={`btn ${zoom === 1 ? "" : "btn-secondary"}`}
+                  style={{ padding: "6px 10px", fontSize: "0.78rem" }}
+                  onClick={() => {
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  title="Fit image to screen"
+                >
+                  Fit
+                </button>
+                <button
+                  className={`btn ${zoom === 2 ? "" : "btn-secondary"}`}
+                  style={{ padding: "6px 10px", fontSize: "0.78rem" }}
+                  onClick={() => {
+                    setZoom(2);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  title="1:1 / 2× Detail Inspection"
+                >
+                  1:1
+                </button>
               </>
             )}
             <button className="btn btn-secondary" onClick={onClose}>

@@ -73,14 +73,7 @@ export function DashboardPage({ userId }: { userId: string }) {
       <h2 style={{ marginTop: 0 }}>Dashboard</h2>
 
       {isWorkerActive && stats && (
-        <div
-          className="card"
-          style={{
-            borderColor: "rgba(59, 130, 246, 0.55)",
-            background:
-              "linear-gradient(135deg, rgba(59, 130, 246, 0.14), rgba(139, 92, 246, 0.1))",
-          }}
-        >
+        <div className="card panel-accent">
           <div
             style={{
               display: "flex",

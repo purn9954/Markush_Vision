@@ -6,6 +6,7 @@ import {
   mediaFileUrl,
   reprocessMedia,
 } from "../api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { MediaViewerModal } from "../components/MediaViewerModal";
 import { SkeletonGrid } from "../components/SkeletonGrid";
 import { useUi } from "../components/ToastContext";
@@ -21,6 +22,11 @@ export function MediaGalleryPage({ userId }: { userId: string }) {
   const [viewingIdx, setViewingIdx] = useState<number | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmState, setConfirmState] = useState<
+    | { kind: "single"; media: MediaRecord }
+    | { kind: "bulk" }
+    | null
+  >(null);
   const [error, setError] = useState<string | null>(null);
 
   const PAGE_SIZE = 60;
@@ -68,15 +74,39 @@ export function MediaGalleryPage({ userId }: { userId: string }) {
     }
   }
 
-  async function handleDelete(m: MediaRecord) {
-    if (!window.confirm(`Delete "${m.original_filename}" and its detected faces?`)) return;
+  function handleDelete(m: MediaRecord) {
+    setConfirmState({ kind: "single", media: m });
+  }
+
+  async function executeConfirmedDelete() {
+    if (!confirmState) return;
+    if (confirmState.kind === "single") {
+      const m = confirmState.media;
+      setConfirmState(null);
+      try {
+        await deleteMedia(userId, m.id);
+        setItems((prev) => prev.filter((x) => x.id !== m.id));
+        setSelectedIds((prev) => prev.filter((id) => id !== m.id));
+        notify("Media deleted", "ok");
+      } catch (e) {
+        notify((e as Error).message, "err");
+      }
+      return;
+    }
+
+    setConfirmState(null);
+    setBulkBusy(true);
     try {
-      await deleteMedia(userId, m.id);
-      setItems((prev) => prev.filter((x) => x.id !== m.id));
-      setSelectedIds((prev) => prev.filter((id) => id !== m.id));
-      notify("Media deleted", "ok");
+      for (const id of selectedIds) {
+        await deleteMedia(userId, id);
+      }
+      setItems((prev) => prev.filter((x) => !selectedIds.includes(x.id)));
+      notify(`Deleted ${selectedIds.length} media item(s)`, "ok");
+      setSelectedIds([]);
     } catch (e) {
       notify((e as Error).message, "err");
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -119,26 +149,25 @@ export function MediaGalleryPage({ userId }: { userId: string }) {
     }
   }
 
-  async function handleBulkDelete() {
+  function handleBulkDelete() {
     if (selectedIds.length === 0) return;
-    if (!window.confirm(`Delete ${selectedIds.length} selected media item(s)?`)) return;
-    setBulkBusy(true);
-    try {
-      for (const id of selectedIds) {
-        await deleteMedia(userId, id);
-      }
-      setItems((prev) => prev.filter((x) => !selectedIds.includes(x.id)));
-      notify(`Deleted ${selectedIds.length} media item(s)`, "ok");
-      setSelectedIds([]);
-    } catch (e) {
-      notify((e as Error).message, "err");
-    } finally {
-      setBulkBusy(false);
-    }
+    setConfirmState({ kind: "bulk" });
   }
 
   return (
     <div>
+      <ConfirmDialog
+        open={confirmState !== null}
+        title={confirmState?.kind === "bulk" ? "Delete Selected Media?" : "Delete Media File?"}
+        message={
+          confirmState?.kind === "bulk"
+            ? `Delete ${selectedIds.length} selected media item(s) and their detected faces?`
+            : `Delete "${confirmState?.kind === "single" ? confirmState.media.original_filename : ""}" and its detected faces?`
+        }
+        confirmLabel="Delete"
+        onConfirm={() => void executeConfirmedDelete()}
+        onCancel={() => setConfirmState(null)}
+      />
       <div
         style={{
           display: "flex",

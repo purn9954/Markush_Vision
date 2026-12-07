@@ -139,17 +139,19 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
     }
   }
 
-  // Live detection loop every 750ms while camera is active
+  // Live detection loop every 750ms while camera is active and tab is visible
   useEffect(() => {
     if (!running) return;
     const timer = setInterval(() => {
-      void captureCurrentFrame(false);
+      if (!document.hidden) {
+        void captureCurrentFrame(false);
+      }
     }, 750);
     return () => clearInterval(timer);
   }, [running, userId, mode]);
 
   return (
-    <div className="card" style={{ borderColor: running ? "rgba(34, 197, 94, 0.5)" : undefined }}>
+    <div className="card" style={{ borderColor: running ? "rgba(32, 214, 160, 0.5)" : undefined }}>
       <div
         style={{
           display: "flex",
@@ -213,8 +215,7 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
           ) : (
             <button
               type="button"
-              className="btn"
-              style={{ background: "linear-gradient(135deg, #ef4444, #b91c1c)" }}
+              className="btn btn-danger"
               onClick={stopCamera}
             >
               {mode === "add" ? "Stop Camera & Select Faces" : "Stop Camera"}
@@ -246,7 +247,8 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
               style={{
                 maxWidth: "100%",
                 maxHeight: 420,
-                borderRadius: 12,
+                borderRadius: 4,
+                border: "1px solid var(--border)",
                 background: "#000",
                 display: "block",
               }}

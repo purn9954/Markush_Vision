@@ -9,6 +9,7 @@ import {
   storageUrl,
   suggestDuplicates,
 } from "../api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { SkeletonGrid } from "../components/SkeletonGrid";
 import { useUi } from "../components/ToastContext";
 
@@ -31,6 +32,11 @@ export function PersonsPage({ userId }: { userId: string }) {
   const [suggestions, setSuggestions] = useState<DuplicateSuggestion[] | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmState, setConfirmState] = useState<
+    | { kind: "single"; person: PersonRecord }
+    | { kind: "bulk" }
+    | null
+  >(null);
 
   const PAGE_SIZE = 200;
 
@@ -81,18 +87,40 @@ export function PersonsPage({ userId }: { userId: string }) {
     return list;
   }, [persons, filter, sort]);
 
-  async function handleDeletePerson(e: React.MouseEvent, person: PersonRecord) {
+  function handleDeletePerson(e: React.MouseEvent, person: PersonRecord) {
     e.preventDefault();
     e.stopPropagation();
-    if (!window.confirm(`Delete "${person.name ?? "Unnamed Person"}" and all their face crops?`)) {
+    setConfirmState({ kind: "single", person });
+  }
+
+  async function executeConfirmedDelete() {
+    if (!confirmState) return;
+    if (confirmState.kind === "single") {
+      const person = confirmState.person;
+      setConfirmState(null);
+      try {
+        await deletePerson(userId, person.id);
+        setPersons((prev) => prev.filter((p) => p.id !== person.id));
+        notify("Person profile deleted", "ok");
+      } catch (err) {
+        notify((err as Error).message, "err");
+      }
       return;
     }
+
+    setConfirmState(null);
+    setBulkBusy(true);
     try {
-      await deletePerson(userId, person.id);
-      setPersons((prev) => prev.filter((p) => p.id !== person.id));
-      notify("Person profile deleted", "ok");
+      for (const id of selectedIds) {
+        await deletePerson(userId, id);
+      }
+      setPersons((prev) => prev.filter((p) => !selectedIds.includes(p.id)));
+      setSelectedIds([]);
+      notify(`Deleted ${selectedIds.length} profile(s)`, "ok");
     } catch (err) {
       notify((err as Error).message, "err");
+    } finally {
+      setBulkBusy(false);
     }
   }
 
@@ -159,10 +187,10 @@ export function PersonsPage({ userId }: { userId: string }) {
       setSuggestions((prev) =>
         prev
           ? prev.filter(
-              (x) =>
-                x.person_a.id !== s.person_b.id &&
-                x.person_b.id !== s.person_b.id
-            )
+            (x) =>
+              x.person_a.id !== s.person_b.id &&
+              x.person_b.id !== s.person_b.id
+          )
           : null
       );
       notify("Merged into same person profile!", "ok");
@@ -204,26 +232,25 @@ export function PersonsPage({ userId }: { userId: string }) {
     }
   }
 
-  async function handleBulkDelete() {
+  function handleBulkDelete() {
     if (selectedIds.length === 0) return;
-    if (!window.confirm(`Delete ${selectedIds.length} selected person profile(s)?`)) return;
-    setBulkBusy(true);
-    try {
-      for (const id of selectedIds) {
-        await deletePerson(userId, id);
-      }
-      setPersons((prev) => prev.filter((p) => !selectedIds.includes(p.id)));
-      setSelectedIds([]);
-      notify(`Deleted ${selectedIds.length} profile(s)`, "ok");
-    } catch (err) {
-      notify((err as Error).message, "err");
-    } finally {
-      setBulkBusy(false);
-    }
+    setConfirmState({ kind: "bulk" });
   }
 
   return (
     <div>
+      <ConfirmDialog
+        open={confirmState !== null}
+        title={confirmState?.kind === "bulk" ? "Delete Selected Profiles?" : "Delete Person Profile?"}
+        message={
+          confirmState?.kind === "bulk"
+            ? `Delete ${selectedIds.length} selected person profile(s) and all associated face crops?`
+            : `Delete "${confirmState?.kind === "single" ? confirmState.person.name ?? "Unnamed Person" : ""}" and all their face crops?`
+        }
+        confirmLabel="Delete"
+        onConfirm={() => void executeConfirmedDelete()}
+        onCancel={() => setConfirmState(null)}
+      />
       <div
         style={{
           display: "flex",
@@ -259,7 +286,7 @@ export function PersonsPage({ userId }: { userId: string }) {
       </div>
 
       {suggestions && (
-        <div className="card" style={{ borderColor: "rgba(59, 130, 246, 0.45)" }}>
+        <div className="card panel-accent">
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
             <h3 style={{ margin: 0 }}>Possible Same Person ({suggestions.length})</h3>
             <button className="btn btn-secondary" onClick={() => setSuggestions(null)}>
@@ -319,12 +346,12 @@ export function PersonsPage({ userId }: { userId: string }) {
                         setSuggestions((prev) =>
                           prev
                             ? prev.filter(
-                                (x) =>
-                                  !(
-                                    x.person_a.id === s.person_a.id &&
-                                    x.person_b.id === s.person_b.id
-                                  )
-                              )
+                              (x) =>
+                                !(
+                                  x.person_a.id === s.person_a.id &&
+                                  x.person_b.id === s.person_b.id
+                                )
+                            )
                             : null
                         )
                       }

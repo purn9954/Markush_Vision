@@ -209,8 +209,7 @@ export function SettingsPage({ userId }: { userId: string }) {
           />
           <button
             type="button"
-            className="btn"
-            style={{ background: "linear-gradient(135deg, #ef4444, #b91c1c)" }}
+            className="btn btn-danger"
             disabled={wiping || confirmText.trim() !== "DELETE ALL DATA"}
             onClick={() => void handleWipeAll()}
           >

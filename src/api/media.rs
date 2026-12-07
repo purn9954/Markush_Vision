@@ -486,12 +486,11 @@ pub async fn commit_staged_media(
     }
 
     let selected_set: std::collections::HashSet<usize> = body.selected_indices.into_iter().collect();
-    let selected_faces: Vec<ExtractedFace> = staged
+    let selected_faces: Vec<(usize, ExtractedFace)> = staged
         .faces
         .into_iter()
         .enumerate()
         .filter(|(idx, _)| selected_set.contains(idx))
-        .map(|(_, f)| f)
         .collect();
 
     let _ = state.storage.delete_staging_dir(user_id, body.staging_id).await;
@@ -517,7 +516,8 @@ pub async fn commit_staged_media(
         )
         .await?;
 
-    for face in selected_faces {
+    let mut saved_persons: Vec<Value> = Vec::with_capacity(selected_faces.len());
+    for (orig_idx, face) in selected_faces {
         let matches = state
             .qdrant
             .search_user_faces(user_id, face.embedding.clone(), 1, match_threshold)
@@ -561,6 +561,7 @@ pub async fn commit_staged_media(
                     face.quality_score,
                 )
                 .await?;
+            saved_persons.push(json!({ "index": orig_idx, "person_id": person.id }));
             continue;
         };
 
@@ -588,11 +589,13 @@ pub async fn commit_staged_media(
                 face.quality_score,
             )
             .await?;
+        saved_persons.push(json!({ "index": orig_idx, "person_id": person_id }));
     }
 
     Ok(Json(json!({
         "media_id": media.id,
         "saved_faces": media.faces_detected,
+        "saved_persons": saved_persons,
         "discarded": false
     })))
 }

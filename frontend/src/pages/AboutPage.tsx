@@ -1,4 +1,15 @@
-export function AboutPage() {
+import { useEffect, useState } from "react";
+import { getStorageUsage, StorageUsageResponse } from "../api";
+
+export function AboutPage({ userId = "user_1" }: { userId?: string }) {
+  const [usage, setUsage] = useState<StorageUsageResponse | null>(null);
+
+  useEffect(() => {
+    getStorageUsage(userId)
+      .then(setUsage)
+      .catch(() => {});
+  }, [userId]);
+
   return (
     <div>
       <div className="card panel-accent">
@@ -53,33 +64,47 @@ export function AboutPage() {
       {/* What It Does */}
       <div className="card">
         <h3 style={{ marginTop: 0 }}>What Markush_Vision Does</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12 }}>
-          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 12, border: "1px solid var(--border)" }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>1. Auto-Detect &amp; Profile</div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 250px), 1fr))", gap: 12 }}>
+          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>1. Ingest, Auto-Detect &amp; Review</div>
             <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
-              Upload photos, videos, or import 7,000+ images from a server folder. Every face is
-              automatically detected, matched to an existing person, or grouped into a new profile.
+              Upload photos, videos, or import 7,000+ images from a server folder. Review and select
+              detected face crops before indexing, or auto-assign to existing/new profiles.
             </div>
           </div>
-          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 12, border: "1px solid var(--border)" }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>2. Review &amp; Select Faces</div>
+          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>2. Face Match &amp; Live Camera Log</div>
             <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
-              Preview all detected faces in an uploaded photo before saving—keep only the people you
-              want and automatically discard the rest.
+              Match photos/videos with interactive bounding boxes, similarity scores, and Watchlist alerts.
+              Live phone/laptop camera accumulates detected faces one by one until cleared.
             </div>
           </div>
-          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 12, border: "1px solid var(--border)" }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>3. Past History &amp; Linking</div>
+          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>3. 1:1 Verify &amp; Duplicate Detection</div>
             <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
-              Document each person&apos;s name, location, occupation, tags, and past details. Drag &amp;
-              drop or link duplicate profiles by ID so future uploads treat them as the same person.
+              Run direct side-by-side 1:1 facial verification without indexing, scan Qdrant for high-similarity
+              duplicate profiles, and merge or link records with drag-and-drop.
             </div>
           </div>
-          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 12, border: "1px solid var(--border)" }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>4. Multi-Image &amp; Live Camera Match</div>
+          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>4. Investigation Case Workspace</div>
             <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
-              Match one or many photos at once, or use your laptop/phone camera over HTTPS Wi-Fi for
-              real-time multi-face bounding boxes and identity lookup.
+              Group repeated unmatched faces into Unknown Subject Clusters, inspect video face tracks with
+              live side dossiers, manage notes/docs/draggable diagrams, and export full Case PDFs.
+            </div>
+          </div>
+          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>5. Dossiers, Wiki Sync &amp; Co-Appearances</div>
+            <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
+              Structured profile facts, social/web links, attached files, Wikipedia &amp; web search sync,
+              co-appearance associate discovery, and downloadable Person PDF dossiers.
+            </div>
+          </div>
+          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>6. History, Jobs &amp; System Integrity</div>
+            <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
+              Save match snapshots to History, monitor background jobs in real time, audit storage usage,
+              repair Qdrant/PostgreSQL/disk mismatches, and export or customize database paths.
             </div>
           </div>
         </div>
@@ -118,7 +143,7 @@ export function AboutPage() {
       </div>
 
       {/* Technology Stack + Backend & Frontend Design */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 18 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 18 }}>
         <div className="card" style={{ marginBottom: 0 }}>
           <h3 style={{ marginTop: 0 }}>Backend Design (Rust)</h3>
           <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", lineHeight: 1.75, fontSize: "0.88rem" }}>
@@ -135,18 +160,53 @@ export function AboutPage() {
           <h3 style={{ marginTop: 0 }}>Frontend Design (React)</h3>
           <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", lineHeight: 1.75, fontSize: "0.88rem" }}>
             <li><strong>Stack:</strong> <code>React 18</code> + <code>TypeScript</code> + <code>Vite</code> + <code>React Router</code></li>
-            <li><strong>Multi-Page UI:</strong> Dashboard, Add Face, Face Match, User Search, Person Data, Media Gallery, Settings, About</li>
-            <li><strong>Visual Tools:</strong> Interactive bounding-box face maps, side-by-side similarity rings, zoom/pan lightbox</li>
-            <li><strong>Bulk Controls:</strong> Drag-and-drop profile merging, floating multi-select bars, live worker throughput banner</li>
-            <li><strong>Mobile LAN HTTPS:</strong> Nginx + self-signed TLS proxy enabling phone live camera over Wi-Fi</li>
+            <li><strong>Workstation Pages:</strong> Dashboard, Ingest &amp; Add Face, Face Match, 1:1 Verify, Subject Search, Person Profiles, Media Archive, Investigations, History, Background Jobs, Settings, System Info</li>
+            <li><strong>Visual Tools:</strong> Interactive bounding-box face maps, video track overlay player, draggable investigation diagrams, PDF dossier &amp; case export, <code>Ctrl+K</code> command palette</li>
+            <li><strong>State &amp; Controls:</strong> Persistent page state across navigation, drag-and-drop profile merging, watchlist alert banners, live camera session log</li>
+            <li><strong>Mobile &amp; LAN HTTPS:</strong> Responsive phone layout + Nginx TLS proxy for phone live camera over Wi-Fi</li>
           </ul>
         </div>
       </div>
 
+      {/* Storage Disk Usage Breakdown */}
+      {usage && (
+        <div className="card" style={{ marginTop: 18 }}>
+          <h3 style={{ marginTop: 0 }}>Storage Disk Usage Breakdown</h3>
+          <div className="mono" style={{ fontSize: "0.8rem", color: "#00C8FF", marginBottom: 10 }}>
+            TOTAL: {usage.total_files.toLocaleString()} FILES · {(usage.total_bytes / (1024 * 1024)).toFixed(2)} MB
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {usage.categories.map((cat) => {
+              const pct = usage.total_bytes > 0 ? (cat.bytes / usage.total_bytes) * 100 : 0;
+              return (
+                <div
+                  key={cat.key}
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: "6px 12px",
+                    fontSize: "0.82rem",
+                  }}
+                >
+                  <div style={{ flex: "1 1 200px", minWidth: 0 }}>{cat.label}</div>
+                  <div style={{ flex: "2 1 140px", minWidth: 100, height: 10, background: "#080B0F", border: "1px solid #263443", borderRadius: 3, overflow: "hidden" }}>
+                    <div style={{ width: `${pct}%`, height: "100%", background: "#00C8FF" }} />
+                  </div>
+                  <div className="mono" style={{ flex: "0 0 auto", textAlign: "right", color: "var(--muted)" }}>
+                    {cat.files} files · {(cat.bytes / (1024 * 1024)).toFixed(2)} MB
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* How Easy It Is to Use */}
       <div className="card" style={{ marginTop: 18 }}>
         <h3 style={{ marginTop: 0 }}>How Easy It Is to Use</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12, fontSize: "0.86rem", color: "var(--muted)" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 210px), 1fr))", gap: 12, fontSize: "0.86rem", color: "var(--muted)" }}>
           <div>
             <strong style={{ color: "var(--text)" }}>Step 1 — Start Everything:</strong>
             <div style={{ marginTop: 4 }}>Run <code>sudo docker compose up -d --build</code> once on your machine.</div>

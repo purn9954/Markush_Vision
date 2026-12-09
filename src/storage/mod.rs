@@ -57,6 +57,45 @@ impl StorageService {
         Ok(rel_key)
     }
 
+    pub async fn save_person_file(
+        &self,
+        user_id: Uuid,
+        person_id: Uuid,
+        file_id: Uuid,
+        ext: &str,
+        bytes: &[u8],
+    ) -> AppResult<String> {
+        let safe_ext = if ext.is_empty() { "bin" } else { ext };
+        let rel_key = format!("{}/files/{}/{}.{}", user_id, person_id, file_id, safe_ext);
+        let full_path = self.resolve_path(&rel_key);
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::write(&full_path, bytes).await?;
+        Ok(rel_key)
+    }
+
+    pub async fn save_investigation_file(
+        &self,
+        user_id: Uuid,
+        investigation_id: Uuid,
+        file_id: Uuid,
+        ext: &str,
+        bytes: &[u8],
+    ) -> AppResult<String> {
+        let safe_ext = if ext.is_empty() { "bin" } else { ext };
+        let rel_key = format!(
+            "{}/investigations/{}/{}.{}",
+            user_id, investigation_id, file_id, safe_ext
+        );
+        let full_path = self.resolve_path(&rel_key);
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::write(&full_path, bytes).await?;
+        Ok(rel_key)
+    }
+
     pub async fn save_video_frame(
         &self,
         user_id: Uuid,

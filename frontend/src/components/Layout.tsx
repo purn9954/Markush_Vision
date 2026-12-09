@@ -1,7 +1,26 @@
 import { useEffect, useState } from "react";
-import { NavLink, Outlet } from "react-router-dom";
+import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { API_BASE } from "../api";
 import { CommandPalette } from "./CommandPalette";
+
+function resolvePageTitle(pathname: string): string {
+  if (pathname === "/") return "Dashboard";
+  if (pathname.startsWith("/add-face")) return "Ingest & Add Face";
+  if (pathname.startsWith("/match")) return "Face Match";
+  if (pathname.startsWith("/compare")) return "1:1 Verify";
+  if (pathname.startsWith("/search")) return "Subject Search";
+  if (pathname === "/persons/new") return "Create Profile";
+  if (pathname.startsWith("/persons/")) return "Person Dossier";
+  if (pathname.startsWith("/persons")) return "Person Profiles";
+  if (pathname.startsWith("/media")) return "Media Archive";
+  if (pathname.startsWith("/investigations/")) return "Case Workspace";
+  if (pathname.startsWith("/investigations")) return "Investigations";
+  if (pathname.startsWith("/history")) return "History";
+  if (pathname.startsWith("/jobs")) return "Background Jobs";
+  if (pathname.startsWith("/settings")) return "Settings";
+  if (pathname.startsWith("/about")) return "System Information";
+  return "Markush Vision";
+}
 
 interface LayoutProps {
   userId: string;
@@ -28,6 +47,8 @@ function NavIcon({ path }: { path: string }) {
 }
 
 export function Layout({ userId, onUserIdChange }: LayoutProps) {
+  const location = useLocation();
+  const pageTitle = resolvePageTitle(location.pathname);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -35,16 +56,36 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
 
   useEffect(() => {
     let mounted = true;
+    let inFlight = false;
+    let failCount = 0;
+
     const check = async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 6000);
       try {
-        const res = await fetch(`${API_BASE}/ready`);
-        if (mounted) setBackendOnline(res.ok);
+        const res = await fetch(`${API_BASE}/ready`, { signal: controller.signal });
+        if (!mounted) return;
+        if (res.ok) {
+          failCount = 0;
+          setBackendOnline(true);
+        } else {
+          failCount += 1;
+          if (failCount >= 2) setBackendOnline(false);
+        }
       } catch {
-        if (mounted) setBackendOnline(false);
+        if (!mounted) return;
+        failCount += 1;
+        if (failCount >= 2) setBackendOnline(false);
+      } finally {
+        clearTimeout(timeoutId);
+        inFlight = false;
       }
     };
+
     void check();
-    const timer = setInterval(check, 10000);
+    const timer = setInterval(() => void check(), 10000);
     return () => {
       mounted = false;
       clearInterval(timer);
@@ -74,6 +115,7 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
       items: [
         { to: "/add-face", title: "Ingest & Add Face", icon: "M12 5v14M5 12h14" },
         { to: "/match", title: "Face Match", icon: "M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z" },
+        { to: "/compare", title: "1:1 Verify", icon: "M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" },
         { to: "/search", title: "Subject Search", icon: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.35-4.35" },
       ],
     },
@@ -82,12 +124,14 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
       items: [
         { to: "/persons", title: "Person Profiles", icon: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" },
         { to: "/media", title: "Media Archive", icon: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21" },
-        { to: "/history", title: "History", icon: "M12 8v4l3 3M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" },
+        { to: "/investigations", title: "Investigations", icon: "M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2m-6 9l2 2 4-4" },
+      { to: "/history", title: "History", icon: "M12 8v4l3 3M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" },
       ],
     },
     {
       label: "System",
       items: [
+        { to: "/jobs", title: "Background Jobs", icon: "M4 6h16M4 12h16M4 18h10" },
         { to: "/settings", title: "Settings", icon: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.4 1.1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" },
         { to: "/about", title: "System Information", icon: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16v-4M12 8h.01" },
       ],
@@ -129,6 +173,15 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
             aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           >
             {collapsed ? "»" : "«"}
+          </button>
+          <button
+            type="button"
+            className="mobile-close-btn"
+            onClick={() => setMobileOpen(false)}
+            title="Close navigation"
+            aria-label="Close navigation"
+          >
+            ✕
           </button>
         </div>
 
@@ -203,20 +256,28 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
               onClick={() => setMobileOpen((v) => !v)}
               aria-label="Toggle navigation menu"
             >
-              ☰
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+                <line x1="3" y1="6" x2="21" y2="6" />
+                <line x1="3" y1="12" x2="21" y2="12" />
+                <line x1="3" y1="18" x2="21" y2="18" />
+              </svg>
             </button>
+            <div className="topbar-page-title" title={pageTitle}>
+              {pageTitle}
+            </div>
             <button
               type="button"
               className="cmd-trigger"
               onClick={() => setCmdOpen(true)}
               aria-label="Open command palette"
             >
-              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <span className="cmd-trigger-label">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" style={{ flexShrink: 0 }}>
                   <circle cx="11" cy="11" r="8" />
                   <path d="M21 21l-4.35-4.35" />
                 </svg>
-                <span>Search subjects, media, or jump...</span>
+                <span className="cmd-text-full">Search subjects, media, or jump...</span>
+                <span className="cmd-text-short">Search...</span>
               </span>
               <span className="kbd">Ctrl+K</span>
             </button>
@@ -227,17 +288,34 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
               className={`status-pill ${
                 backendOnline === true ? "online" : backendOnline === false ? "offline" : ""
               }`}
+              title={
+                backendOnline === true
+                  ? "Backend API Online"
+                  : backendOnline === false
+                  ? "Backend API Offline"
+                  : "Connecting to Backend API"
+              }
             >
-              {backendOnline === true
-                ? "● API READY"
-                : backendOnline === false
-                ? "● API OFFLINE"
-                : "● CONNECTING"}
+              <span className="status-pill-full">
+                {backendOnline === true
+                  ? "● API READY"
+                  : backendOnline === false
+                  ? "● API OFFLINE"
+                  : "● CONNECTING"}
+              </span>
+              <span className="status-pill-short">
+                {backendOnline === true
+                  ? "● READY"
+                  : backendOnline === false
+                  ? "● OFF"
+                  : "● ..."}
+              </span>
             </span>
-            <div className="user-box">
+            <div className="user-box" title="Active Tenant ID">
               <label htmlFor="uid">Tenant</label>
               <input
                 id="uid"
+                aria-label="Tenant ID"
                 value={userId}
                 onChange={(e) => onUserIdChange(e.target.value)}
                 placeholder="user_1"

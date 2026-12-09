@@ -1,7 +1,50 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { SearchFaceResult, searchByFace, storageUrl } from "../api";
+import { PersonRecord, SearchFaceResult, searchByFace, storageUrl } from "../api";
 import { useUi } from "./ToastContext";
+
+interface DetectedPersonLogEntry {
+  key: string;
+  order: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  lastSeenMs: number;
+  seenCount: number;
+  detConfidence: number;
+  bbox: [number, number, number, number];
+  cropDataUrl: string | null;
+  topMatch: {
+    similarity: number;
+    person: PersonRecord;
+  } | null;
+}
+
+function cropFaceFromCanvas(
+  source: HTMLCanvasElement,
+  bbox: [number, number, number, number]
+): string | null {
+  try {
+    const [x1, y1, x2, y2] = bbox;
+    const bw = Math.max(1, x2 - x1);
+    const bh = Math.max(1, y2 - y1);
+    const padX = bw * 0.15;
+    const padY = bh * 0.15;
+    const sx = Math.max(0, Math.floor(x1 - padX));
+    const sy = Math.max(0, Math.floor(y1 - padY));
+    const sw = Math.min(source.width - sx, Math.ceil(bw + padX * 2));
+    const sh = Math.min(source.height - sy, Math.ceil(bh + padY * 2));
+    if (sw <= 0 || sh <= 0) return null;
+    const out = document.createElement("canvas");
+    out.width = 112;
+    out.height = 112;
+    const ctx = out.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, 112, 112);
+    return out.toDataURL("image/jpeg", 0.85);
+  } catch {
+    return null;
+  }
+}
 
 interface LiveCameraPanelProps {
   userId: string;
@@ -16,6 +59,7 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
   const [starting, setStarting] = useState(false);
   const [facingMode, setFacingMode] = useState<"user" | "environment">("environment");
   const [liveFaces, setLiveFaces] = useState<SearchFaceResult[]>([]);
+  const [detectedLog, setDetectedLog] = useState<DetectedPersonLogEntry[]>([]);
   const [videoDims, setVideoDims] = useState<{ w: number; h: number } | null>(null);
   const [capturedCount, setCapturedCount] = useState(0);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -121,6 +165,96 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
       setFramesScanned((n) => n + 1);
       setLiveFaces(res.faces);
 
+      if (res.faces.length > 0) {
+        const nowMs = Date.now();
+        const nowLabel = new Date(nowMs).toLocaleTimeString();
+        const extracted = res.faces.map((face) => ({
+          face,
+          crop: face.crop_data_url || cropFaceFromCanvas(canvas, face.bbox),
+        }));
+
+        setDetectedLog((prev) => {
+          const next = [...prev];
+          for (const { face, crop } of extracted) {
+            const topMatch = face.matches[0] ?? null;
+            if (topMatch) {
+              const key = `person:${topMatch.person.id}`;
+              const existingIdx = next.findIndex((item) => item.key === key);
+              if (existingIdx >= 0) {
+                const existing = next[existingIdx];
+                const betterMatch =
+                  !existing.topMatch || topMatch.similarity >= existing.topMatch.similarity
+                    ? topMatch
+                    : existing.topMatch;
+                next[existingIdx] = {
+                  ...existing,
+                  lastSeenAt: nowLabel,
+                  lastSeenMs: nowMs,
+                  seenCount: existing.seenCount + 1,
+                  detConfidence: Math.max(existing.detConfidence, face.det_confidence),
+                  bbox: face.bbox,
+                  cropDataUrl: crop || existing.cropDataUrl,
+                  topMatch: betterMatch,
+                };
+              } else {
+                next.push({
+                  key,
+                  order: next.length + 1,
+                  firstSeenAt: nowLabel,
+                  lastSeenAt: nowLabel,
+                  lastSeenMs: nowMs,
+                  seenCount: 1,
+                  detConfidence: face.det_confidence,
+                  bbox: face.bbox,
+                  cropDataUrl: crop,
+                  topMatch,
+                });
+              }
+            } else {
+              // Group consecutive unmatched detections of the same region within 4 seconds
+              const [x1, y1, x2, y2] = face.bbox;
+              const cx = (x1 + x2) / 2;
+              const cy = (y1 + y2) / 2;
+              const bw = Math.max(20, x2 - x1);
+              const existingIdx = next.findIndex((item) => {
+                if (item.topMatch !== null) return false;
+                if (nowMs - item.lastSeenMs > 4000) return false;
+                const [ex1, ey1, ex2, ey2] = item.bbox;
+                const ecx = (ex1 + ex2) / 2;
+                const ecy = (ey1 + ey2) / 2;
+                return Math.hypot(cx - ecx, cy - ecy) < bw * 1.1;
+              });
+              if (existingIdx >= 0) {
+                const existing = next[existingIdx];
+                next[existingIdx] = {
+                  ...existing,
+                  lastSeenAt: nowLabel,
+                  lastSeenMs: nowMs,
+                  seenCount: existing.seenCount + 1,
+                  detConfidence: Math.max(existing.detConfidence, face.det_confidence),
+                  bbox: face.bbox,
+                  cropDataUrl: crop || existing.cropDataUrl,
+                };
+              } else {
+                next.push({
+                  key: `unknown:${nowMs}:${next.length}`,
+                  order: next.length + 1,
+                  firstSeenAt: nowLabel,
+                  lastSeenAt: nowLabel,
+                  lastSeenMs: nowMs,
+                  seenCount: 1,
+                  detConfidence: face.det_confidence,
+                  bbox: face.bbox,
+                  cropDataUrl: crop,
+                  topMatch: null,
+                });
+              }
+            }
+          }
+          return next;
+        });
+      }
+
       if (mode === "add" && (forceSaveSnapshot || res.faces.length > 0)) {
         const now = Date.now();
         if (forceSaveSnapshot || now - lastSnapshotTsRef.current >= 2000) {
@@ -182,6 +316,9 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
           )}
           {running && (
             <span className="badge completed">{liveFaces.length} face(s) live</span>
+          )}
+          {detectedLog.length > 0 && (
+            <span className="badge processing">Logged: {detectedLog.length}</span>
           )}
           {running && mode === "add" && (
             <button
@@ -280,75 +417,198 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
           </div>
 
           {mode === "match" && liveFaces.length > 0 && (
-            <div style={{ marginTop: 16 }}>
-              <h4 style={{ margin: "0 0 10px" }}>
-                Live Detected Faces &amp; Matches ({liveFaces.length})
-              </h4>
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))",
-                  gap: 10,
-                }}
-              >
-                {liveFaces.map((face, idx) => {
-                  const m = face.matches[0];
-                  return (
-                    <div
-                      key={idx}
-                      className="card"
-                      style={{ margin: 0, padding: 12, background: "var(--surface-2)" }}
-                    >
-                      <div style={{ fontWeight: 700, fontSize: "0.85rem", marginBottom: 8 }}>
-                        Face #{idx + 1} · Conf {(face.det_confidence * 100).toFixed(0)}%
-                      </div>
-                      {!m ? (
-                        <div style={{ color: "var(--muted)", fontSize: "0.82rem" }}>
-                          No matching profile in database
-                        </div>
-                      ) : (
-                        <Link
-                          to={`/persons/${m.person.id}`}
-                          style={{ display: "flex", alignItems: "center", gap: 10 }}
-                        >
-                          {m.person.primary_face_path ? (
-                            <img
-                              src={storageUrl(m.person.primary_face_path)}
-                              alt={m.person.name ?? "Match"}
-                              style={{
-                                width: 54,
-                                height: 54,
-                                borderRadius: 10,
-                                objectFit: "cover",
-                              }}
-                            />
-                          ) : (
-                            <div
-                              className="person-placeholder"
-                              style={{ width: 54, height: 54, borderRadius: 10 }}
-                            >
-                              N/A
-                            </div>
-                          )}
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div className="person-name">
-                              {m.person.name ?? "Unnamed Person"}
-                            </div>
-                            <div className="person-sub">
-                              Match: {(m.similarity * 100).toFixed(1)}% · {m.person.face_count} faces
-                            </div>
-                            {m.person.location && (
-                              <div className="person-sub">{m.person.location}</div>
-                            )}
-                          </div>
-                        </Link>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+            <div style={{ marginTop: 12, fontSize: "0.78rem", color: "var(--muted)" }}>
+              Live frame: {liveFaces.length} face(s) currently in view — all detected subjects are saved in the session log below.
             </div>
           )}
+        </div>
+      )}
+
+      {detectedLog.length > 0 && (
+        <div style={{ marginTop: running ? 16 : 14 }}>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 8,
+              marginBottom: 10,
+            }}
+          >
+            <div>
+              <h4 style={{ margin: 0 }}>
+                Detected Faces Log ({detectedLog.length})
+              </h4>
+              <div style={{ fontSize: "0.78rem", color: "var(--muted)", marginTop: 2 }}>
+                {running
+                  ? "Accumulating detected faces one by one during live camera session."
+                  : "Camera stopped — detected faces remain listed here until you click Clear All."}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn btn-danger"
+              style={{ padding: "5px 12px", fontSize: "0.78rem" }}
+              onClick={() => setDetectedLog([])}
+            >
+              Clear All
+            </button>
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fill, minmax(270px, 1fr))",
+              gap: 10,
+            }}
+          >
+            {detectedLog.map((entry) => {
+              const m = entry.topMatch;
+              return (
+                <div
+                  key={entry.key}
+                  className="card"
+                  style={{
+                    margin: 0,
+                    padding: 12,
+                    background: "var(--surface-2)",
+                    borderColor: m?.person.is_watchlist
+                      ? "rgba(255, 82, 99, 0.55)"
+                      : m
+                      ? "rgba(32, 214, 160, 0.35)"
+                      : undefined,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      marginBottom: 8,
+                      fontFamily: "'JetBrains Mono', monospace",
+                      fontSize: "0.74rem",
+                    }}
+                  >
+                    <span style={{ fontWeight: 700, color: "#00C8FF" }}>
+                      #{String(entry.order).padStart(2, "0")} · Conf {(entry.detConfidence * 100).toFixed(0)}%
+                    </span>
+                    <span style={{ color: "var(--muted)" }}>
+                      Seen {entry.seenCount}x · {entry.lastSeenAt}
+                    </span>
+                  </div>
+
+                  {!m ? (
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      {entry.cropDataUrl ? (
+                        <img
+                          src={entry.cropDataUrl}
+                          alt={`Unknown face #${entry.order}`}
+                          style={{
+                            width: 54,
+                            height: 54,
+                            borderRadius: 6,
+                            objectFit: "cover",
+                            border: "1px solid var(--border)",
+                          }}
+                        />
+                      ) : (
+                        <div
+                          className="person-placeholder"
+                          style={{ width: 54, height: 54, borderRadius: 6 }}
+                        >
+                          ?
+                        </div>
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="person-name" style={{ color: "#F4B942" }}>
+                          Unmatched Face
+                        </div>
+                        <div className="person-sub">
+                          No matching profile in database
+                        </div>
+                        <div className="person-sub">
+                          First seen: {entry.firstSeenAt}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <Link
+                      to={`/persons/${m.person.id}`}
+                      style={{ display: "flex", alignItems: "center", gap: 10, textDecoration: "none" }}
+                    >
+                      {entry.cropDataUrl && (
+                        <img
+                          src={entry.cropDataUrl}
+                          alt="Live crop"
+                          title="Captured camera crop"
+                          style={{
+                            width: 48,
+                            height: 48,
+                            borderRadius: 6,
+                            objectFit: "cover",
+                            border: "1px solid rgba(0, 200, 255, 0.35)",
+                            flexShrink: 0,
+                          }}
+                        />
+                      )}
+                      {m.person.primary_face_path ? (
+                        <img
+                          src={storageUrl(m.person.primary_face_path)}
+                          alt={m.person.name ?? "Match"}
+                          title="Matched profile portrait"
+                          style={{
+                            width: 54,
+                            height: 54,
+                            borderRadius: 6,
+                            objectFit: "cover",
+                            border: "1px solid rgba(32, 214, 160, 0.45)",
+                            flexShrink: 0,
+                          }}
+                        />
+                      ) : (
+                        <div
+                          className="person-placeholder"
+                          style={{ width: 54, height: 54, borderRadius: 6, flexShrink: 0 }}
+                        >
+                          N/A
+                        </div>
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="person-name">
+                          {m.person.name ?? "Unnamed Person"}
+                        </div>
+                        {m.person.is_watchlist && (
+                          <div
+                            style={{
+                              marginTop: 3,
+                              padding: "2px 6px",
+                              borderRadius: 4,
+                              border: "1px solid rgba(255, 82, 99, 0.55)",
+                              background: "rgba(255, 82, 99, 0.16)",
+                              color: "#FF5263",
+                              fontFamily: "'JetBrains Mono', monospace",
+                              fontSize: "0.68rem",
+                              fontWeight: 700,
+                            }}
+                          >
+                            WATCHLIST ALERT{m.person.watchlist_reason ? `: ${m.person.watchlist_reason}` : ""}
+                          </div>
+                        )}
+                        <div className="person-sub">
+                          Match: {(m.similarity * 100).toFixed(1)}% · {m.person.face_count} faces
+                        </div>
+                        {m.person.location && (
+                          <div className="person-sub">{m.person.location}</div>
+                        )}
+                      </div>
+                    </Link>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

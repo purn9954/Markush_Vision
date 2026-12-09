@@ -111,7 +111,7 @@ export function CreatePersonPage({ userId }: { userId: string }) {
             </div>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 220px), 1fr))", gap: 12 }}>
             <div>
               <label className="field-label">Location</label>
               <input

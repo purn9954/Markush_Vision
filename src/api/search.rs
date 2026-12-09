@@ -13,7 +13,7 @@ use crate::error::{AppError, AppResult};
 use crate::ml::detector::DetectConfig;
 use crate::ml::exif::{load_oriented_image, open_oriented_image};
 use crate::ml::ExtractedFace;
-use crate::video::{extract_frame_paths, upsert_best_video_track, VideoFaceTrack};
+use crate::video::{extract_frame_paths, upsert_best_video_track, TrackObservation, VideoFaceTrack};
 
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -92,7 +92,7 @@ pub async fn search_by_face(
     let bytes = file_bytes
         .ok_or_else(|| AppError::BadRequest("Missing 'file' multipart field".to_string()))?;
 
-    let (detect_cfg, match_threshold, sample_fps, dedup_threshold) = {
+    let (detect_cfg, match_threshold, sample_fps, dedup_threshold, crowd_mode) = {
         let s = state.settings.read().await;
         (
             DetectConfig {
@@ -103,6 +103,7 @@ pub async fn search_by_face(
             s.face_match_threshold,
             s.video_sample_fps,
             s.video_intra_dedup_threshold,
+            s.crowd_recall_mode,
         )
     };
 
@@ -111,9 +112,11 @@ pub async fn search_by_face(
     struct QueryFaceItem {
         face: ExtractedFace,
         frame_timestamp_ms: Option<i64>,
+        observations: Vec<TrackObservation>,
     }
 
     let mut frames_analyzed = 1usize;
+    let mut frame_dims: Option<(u32, u32)> = None;
     let items: Vec<QueryFaceItem> = if is_video {
         let ext = Path::new(&filename)
             .extension()
@@ -135,13 +138,19 @@ pub async fn search_by_face(
         for (ts, frame_path) in frame_paths {
             let ml = Arc::clone(&state.ml);
             let fp_clone = frame_path.clone();
-            let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
-                let img = open_oriented_image(&fp_clone)?;
-                ml.process_image_with_config(&img, Some(&detect_cfg))
-            })
-            .await
-            .map_err(|e| AppError::Internal(e.into()))??;
+            let (w, h, faces) =
+                tokio::task::spawn_blocking(move || -> AppResult<(u32, u32, Vec<ExtractedFace>)> {
+                    let img = open_oriented_image(&fp_clone)?;
+                    let (w, h) = (img.width(), img.height());
+                    let found = ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)?;
+                    Ok((w, h, found))
+                })
+                .await
+                .map_err(|e| AppError::Internal(e.into()))??;
 
+            if frame_dims.is_none() {
+                frame_dims = Some((w, h));
+            }
             for face in faces {
                 upsert_best_video_track(&mut tracks, face, ts, &frame_path, dedup_threshold);
             }
@@ -149,25 +158,36 @@ pub async fn search_by_face(
 
         tracks
             .into_iter()
-            .map(|t| QueryFaceItem {
-                face: t.best_face,
-                frame_timestamp_ms: Some(t.best_timestamp_ms),
+            .map(|t| {
+                let mean_emb = t.track_mean_embedding();
+                let mut best_face = t.best_face;
+                best_face.embedding = mean_emb;
+                QueryFaceItem {
+                    face: best_face,
+                    frame_timestamp_ms: Some(t.best_timestamp_ms),
+                    observations: t.observations,
+                }
             })
             .collect()
     } else {
         let ml = Arc::clone(&state.ml);
-        let extracted = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
-            let img = load_oriented_image(&bytes)?;
-            ml.process_image_with_config(&img, Some(&detect_cfg))
-        })
-        .await
-        .map_err(|e| AppError::Internal(e.into()))??;
+        let (w, h, extracted) =
+            tokio::task::spawn_blocking(move || -> AppResult<(u32, u32, Vec<ExtractedFace>)> {
+                let img = load_oriented_image(&bytes)?;
+                let (w, h) = (img.width(), img.height());
+                let found = ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)?;
+                Ok((w, h, found))
+            })
+            .await
+            .map_err(|e| AppError::Internal(e.into()))??;
+        frame_dims = Some((w, h));
 
         extracted
             .into_iter()
             .map(|face| QueryFaceItem {
                 face,
                 frame_timestamp_ms: None,
+                observations: Vec::new(),
             })
             .collect()
     };
@@ -203,6 +223,7 @@ pub async fn search_by_face(
             "det_confidence": item.face.confidence,
             "quality_score": item.face.quality_score,
             "frame_timestamp_ms": item.frame_timestamp_ms,
+            "observations": item.observations,
             "crop_data_url": crop_data_url,
             "matches": matched_persons
         }));
@@ -211,7 +232,210 @@ pub async fn search_by_face(
     Ok(Json(json!({
         "media_type": if is_video { "video" } else { "image" },
         "frames_analyzed": frames_analyzed,
+        "frame_width": frame_dims.map(|d| d.0),
+        "frame_height": frame_dims.map(|d| d.1),
         "faces": results
+    })))
+}
+
+fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom > 0.0 { (dot / denom).clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+/// POST /api/v1/search/compare
+/// 1:1 Face Verification: compare two uploaded photos and/or existing person profiles
+/// without indexing anything into PostgreSQL or Qdrant.
+pub async fn compare_faces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let (detect_cfg, match_threshold) = {
+        let s = state.settings.read().await;
+        (
+            DetectConfig {
+                conf_threshold: s.face_det_threshold,
+                nms_threshold: s.face_nms_threshold,
+                min_face_size: s.min_face_size_px,
+            },
+            s.face_match_threshold,
+        )
+    };
+
+    let mut file_a: Option<Vec<u8>> = None;
+    let mut file_b: Option<Vec<u8>> = None;
+    let mut person_id_a: Option<uuid::Uuid> = None;
+    let mut person_id_b: Option<uuid::Uuid> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Multipart error: {e}")))?
+    {
+        match field.name() {
+            Some("file_a") => {
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Failed reading file_a: {e}")))?;
+                if !bytes.is_empty() {
+                    file_a = Some(bytes.to_vec());
+                }
+            }
+            Some("file_b") => {
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Failed reading file_b: {e}")))?;
+                if !bytes.is_empty() {
+                    file_b = Some(bytes.to_vec());
+                }
+            }
+            Some("person_id_a") => {
+                let txt = field.text().await.unwrap_or_default();
+                if let Ok(uid) = uuid::Uuid::parse_str(txt.trim()) {
+                    person_id_a = Some(uid);
+                }
+            }
+            Some("person_id_b") => {
+                let txt = field.text().await.unwrap_or_default();
+                if let Ok(uid) = uuid::Uuid::parse_str(txt.trim()) {
+                    person_id_b = Some(uid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    struct CompareSideFace {
+        label: String,
+        crop_url: String,
+        det_confidence: f32,
+        bbox: [f32; 4],
+        embedding: Vec<f32>,
+    }
+
+    async fn resolve_side(
+        state: &AppState,
+        user_id: uuid::Uuid,
+        detect_cfg: DetectConfig,
+        file_bytes: Option<Vec<u8>>,
+        person_id: Option<uuid::Uuid>,
+        side_label: &str,
+    ) -> AppResult<Vec<CompareSideFace>> {
+        if let Some(bytes) = file_bytes {
+            let ml = Arc::clone(&state.ml);
+            let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
+                let img = load_oriented_image(&bytes)?;
+                ml.process_image_with_config(&img, Some(&detect_cfg))
+            })
+            .await
+            .map_err(|e| AppError::Ml(format!("Task join error: {e}")))??;
+
+            return Ok(faces
+                .into_iter()
+                .enumerate()
+                .map(|(idx, f)| CompareSideFace {
+                    label: format!("{side_label}-FACE-{}", idx + 1),
+                    crop_url: format!("data:image/jpeg;base64,{}", encode_base64(&f.crop_jpeg)),
+                    det_confidence: f.confidence,
+                    bbox: f.bbox,
+                    embedding: f.embedding,
+                })
+                .collect());
+        }
+
+        if let Some(pid) = person_id {
+            let person = state
+                .pg
+                .get_resolved_person(pid, user_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound(format!("Person {pid} not found")))?;
+            let faces = state.pg.list_faces_for_person(person.id, user_id, 1, 0).await?;
+            let face = faces.first().ok_or_else(|| {
+                AppError::BadRequest(format!("Person {} has no indexed face embedding", person.id))
+            })?;
+            let map = state
+                .qdrant
+                .get_vectors_by_ids(&[face.qdrant_point_id])
+                .await?;
+            let emb = map
+                .get(&face.qdrant_point_id)
+                .cloned()
+                .ok_or_else(|| AppError::NotFound("Embedding not found in Qdrant".to_string()))?;
+
+            return Ok(vec![CompareSideFace {
+                label: person.name.unwrap_or_else(|| format!("Person {}", person.id)),
+                crop_url: format!("/storage/{}", person.primary_face_path),
+                det_confidence: face.det_confidence,
+                bbox: [face.bbox_x1, face.bbox_y1, face.bbox_x2, face.bbox_y2],
+                embedding: emb,
+            }]);
+        }
+
+        Err(AppError::BadRequest(format!("Missing image or person for {side_label}")))
+    }
+
+    let faces_a = resolve_side(&state, user_id, detect_cfg, file_a, person_id_a, "A").await?;
+    let faces_b = resolve_side(&state, user_id, detect_cfg, file_b, person_id_b, "B").await?;
+
+    if faces_a.is_empty() || faces_b.is_empty() {
+        return Err(AppError::BadRequest(
+            "No faces detected in one or both inputs".to_string(),
+        ));
+    }
+
+    let mut pairs = Vec::new();
+    for (ia, fa) in faces_a.iter().enumerate() {
+        for (ib, fb) in faces_b.iter().enumerate() {
+            let sim = cosine_sim(&fa.embedding, &fb.embedding);
+            pairs.push(json!({
+                "index_a": ia,
+                "index_b": ib,
+                "similarity": sim,
+                "is_match": sim >= match_threshold
+            }));
+        }
+    }
+    pairs.sort_by(|x, y| {
+        let sx = x["similarity"].as_f64().unwrap_or(0.0);
+        let sy = y["similarity"].as_f64().unwrap_or(0.0);
+        sy.total_cmp(&sx)
+    });
+
+    let serialize_faces = |list: &[CompareSideFace]| -> Vec<Value> {
+        list.iter()
+            .enumerate()
+            .map(|(i, f)| {
+                json!({
+                    "index": i,
+                    "label": f.label,
+                    "crop_url": f.crop_url,
+                    "det_confidence": f.det_confidence,
+                    "bbox": f.bbox
+                })
+            })
+            .collect()
+    };
+
+    Ok(Json(json!({
+        "faces_a": serialize_faces(&faces_a),
+        "faces_b": serialize_faces(&faces_b),
+        "pairs": pairs,
+        "threshold": match_threshold
     })))
 }
 

@@ -34,13 +34,17 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
     ctx.pg.mark_media_processing(media.id).await?;
     let media_path = ctx.storage.resolve_path(&media.storage_path);
 
-    let detect_cfg = {
+    let (detect_cfg, crowd_mode, min_index_quality) = {
         let s = ctx.settings.read().await;
-        DetectConfig {
-            conf_threshold: s.face_det_threshold,
-            nms_threshold: s.face_nms_threshold,
-            min_face_size: s.min_face_size_px,
-        }
+        (
+            DetectConfig {
+                conf_threshold: s.face_det_threshold,
+                nms_threshold: s.face_nms_threshold,
+                min_face_size: s.min_face_size_px,
+            },
+            s.crowd_recall_mode,
+            s.min_index_quality,
+        )
     };
 
     let mut total_saved = 0i32;
@@ -51,12 +55,20 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
 
         let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
             let img = open_oriented_image(&path_clone)?;
-            ml.process_image_with_config(&img, Some(&detect_cfg))
+            ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)
         })
         .await
         .map_err(|e| AppError::Internal(e.into()))??;
 
         for face in faces {
+            if min_index_quality > 0.0 && face.quality_score < min_index_quality {
+                tracing::debug!(
+                    quality = face.quality_score,
+                    min = min_index_quality,
+                    "Skipping low-quality face crop during indexing"
+                );
+                continue;
+            }
             persist_detected_face(ctx, media.user_id, media.id, face, None, None).await?;
             total_saved += 1;
         }
@@ -75,7 +87,7 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
             let fp_clone = frame_path.clone();
             let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
                 let img = open_oriented_image(&fp_clone)?;
-                ml.process_image_with_config(&img, Some(&detect_cfg))
+                ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)
             })
             .await
             .map_err(|e| AppError::Internal(e.into()))??;
@@ -85,13 +97,25 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
             }
         }
 
-        // Persist only the sharpest/best-quality appearance per track + its exact video frame
+        // Persist only the sharpest/best-quality appearance per track + its exact video frame,
+        // using the top-3 sharpest frame mean embedding for stronger recognition accuracy.
         for track in tracks {
+            let mean_emb = track.track_mean_embedding();
+            let mut best_face = track.best_face;
+            best_face.embedding = mean_emb;
+            if min_index_quality > 0.0 && best_face.quality_score < min_index_quality {
+                tracing::debug!(
+                    quality = best_face.quality_score,
+                    min = min_index_quality,
+                    "Skipping low-quality video track during indexing"
+                );
+                continue;
+            }
             persist_detected_face(
                 ctx,
                 media.user_id,
                 media.id,
-                track.best_face,
+                best_face,
                 Some(track.best_timestamp_ms),
                 Some(track.best_frame_path.as_path()),
             )
@@ -210,6 +234,20 @@ async fn persist_detected_face(
             face.quality_score,
         )
         .await?;
+
+    if let Ok(points) = sqlx::query_as::<_, (Uuid, f32)>(
+        "SELECT qdrant_point_id, quality_score FROM faces WHERE user_id = $1 AND person_id = $2",
+    )
+    .bind(user_id)
+    .bind(person_id)
+    .fetch_all(ctx.pg.pool())
+    .await
+    {
+        let _ = ctx
+            .qdrant
+            .upsert_person_centroid(user_id, person_id, &points)
+            .await;
+    }
 
     Ok(())
 }

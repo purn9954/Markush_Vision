@@ -1,9 +1,22 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
+  ExportDataResponse,
+  IntegrityCheckResponse,
+  PathsResponse,
+  PersistedPathConfig,
   RuntimeSettings,
+  StorageUsageResponse,
+  checkIntegrity,
+  exportAllData,
+  getPathsConfig,
   getSettings,
+  getStorageUsage,
+  recomputeCentroids,
+  repairIntegrity,
   resetAllData,
+  resetPathsConfig,
+  savePathsConfig,
   updateSettings,
 } from "../api";
 import { useUi } from "../components/ToastContext";
@@ -18,13 +31,145 @@ export function SettingsPage({ userId }: { userId: string }) {
   const [wiping, setWiping] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Storage, Migrations, Models & Server Paths State
+  const [pathsResp, setPathsResp] = useState<PathsResponse | null>(null);
+  const [pathForm, setPathForm] = useState<PersistedPathConfig | null>(null);
+  const [editingPaths, setEditingPaths] = useState(false);
+  const [savingPaths, setSavingPaths] = useState(false);
+
+  // Export State
+  const [exportTarget, setExportTarget] = useState("");
+  const [includeStorage, setIncludeStorage] = useState(true);
+  const [includeMigrations, setIncludeMigrations] = useState(true);
+  const [includeModels, setIncludeModels] = useState(true);
+  const [exportingData, setExportingData] = useState(false);
+  const [lastExport, setLastExport] = useState<ExportDataResponse | null>(null);
+  const [recomputingCentroids, setRecomputingCentroids] = useState(false);
+
+  // Storage Disk Usage & Integrity Checker State
+  const [storageUsage, setStorageUsage] = useState<StorageUsageResponse | null>(null);
+  const [loadingStorage, setLoadingStorage] = useState(false);
+  const [integrity, setIntegrity] = useState<IntegrityCheckResponse | null>(null);
+  const [checkingIntegrity, setCheckingIntegrity] = useState(false);
+  const [repairingIntegrity, setRepairingIntegrity] = useState(false);
+
+  async function refreshStorageUsage() {
+    setLoadingStorage(true);
+    try {
+      const u = await getStorageUsage(userId);
+      setStorageUsage(u);
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setLoadingStorage(false);
+    }
+  }
+
+  async function handleCheckIntegrity() {
+    setCheckingIntegrity(true);
+    try {
+      const res = await checkIntegrity(userId);
+      setIntegrity(res);
+      notify(res.healthy ? "Database & index integrity is healthy." : "Integrity issues detected!", res.healthy ? "ok" : "info");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setCheckingIntegrity(false);
+    }
+  }
+
+  async function handleRepairIntegrity() {
+    setRepairingIntegrity(true);
+    setGlobalLoading(true);
+    try {
+      const res = await repairIntegrity(userId);
+      notify(
+        `Repaired: ${res.deleted_orphan_vectors} orphan vectors, ${res.deleted_missing_faces} missing-file rows, ${res.fixed_face_counts} face counts.`,
+        "ok"
+      );
+      const refreshed = await checkIntegrity(userId);
+      setIntegrity(refreshed);
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setRepairingIntegrity(false);
+      setGlobalLoading(false);
+    }
+  }
+
   useEffect(() => {
     setGlobalLoading(true);
-    getSettings(userId)
-      .then(setSettings)
+    Promise.all([getSettings(userId), getPathsConfig(userId)])
+      .then(([s, p]) => {
+        setSettings(s);
+        setPathsResp(p);
+        setPathForm(p.active);
+      })
       .catch((e) => setError((e as Error).message))
       .finally(() => setGlobalLoading(false));
   }, [userId, setGlobalLoading]);
+
+  async function handleSavePaths(e: FormEvent) {
+    e.preventDefault();
+    if (!pathForm) return;
+    setSavingPaths(true);
+    try {
+      const res = await savePathsConfig(userId, pathForm);
+      const refreshed = await getPathsConfig(userId);
+      setPathsResp(refreshed);
+      setPathForm(refreshed.active);
+      setEditingPaths(false);
+      notify(res.message, "ok");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setSavingPaths(false);
+    }
+  }
+
+  async function handleResetPaths() {
+    setSavingPaths(true);
+    try {
+      const res = await resetPathsConfig(userId);
+      const refreshed = await getPathsConfig(userId);
+      setPathsResp(refreshed);
+      setPathForm(refreshed.active);
+      setEditingPaths(false);
+      notify(res.message, "ok");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setSavingPaths(false);
+    }
+  }
+
+  async function handleExportData(e: FormEvent) {
+    e.preventDefault();
+    if (!exportTarget.trim()) {
+      notify("Enter a local folder path or remote server IP target.", "err");
+      return;
+    }
+    setExportingData(true);
+    setGlobalLoading(true);
+    try {
+      const res = await exportAllData(userId, {
+        target: exportTarget.trim(),
+        include_storage: includeStorage,
+        include_migrations: includeMigrations,
+        include_models: includeModels,
+      });
+      setLastExport(res);
+      notify(
+        `Export complete: ${res.storage_files + res.migrations_files + res.models_files} file(s) sent to ${res.target}`,
+        "ok"
+      );
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setExportingData(false);
+      setGlobalLoading(false);
+    }
+  }
 
   async function handleSaveSettings(e: FormEvent) {
     e.preventDefault();
@@ -172,6 +317,39 @@ export function SettingsPage({ userId }: { userId: string }) {
                 }
               />
             </div>
+
+            <div>
+              <label className="field-label">Min Indexing Quality Gate (0.00 – 0.90)</label>
+              <input
+                className="input"
+                type="number"
+                step="0.05"
+                min="0"
+                max="0.9"
+                value={settings.min_index_quality ?? 0.25}
+                onChange={(e) =>
+                  setSettings({
+                    ...settings,
+                    min_index_quality: parseFloat(e.target.value) || 0,
+                  })
+                }
+              />
+            </div>
+          </div>
+
+          <div style={{ marginTop: 14 }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: "0.86rem" }}>
+              <input
+                type="checkbox"
+                checked={Boolean(settings.crowd_recall_mode)}
+                onChange={(e) =>
+                  setSettings({ ...settings, crowd_recall_mode: e.target.checked })
+                }
+              />
+              <span>
+                <strong>High-Recall Crowd Mode</strong> (always run 2×2 tiled small-face pass on large group photos &gt; 900px)
+              </span>
+            </label>
           </div>
 
           <div style={{ marginTop: 14, fontSize: "0.82rem", color: "var(--muted)" }}>
@@ -190,6 +368,301 @@ export function SettingsPage({ userId }: { userId: string }) {
           <div className="skeleton" style={{ height: 180 }} />
         </div>
       )}
+
+      <div className="card" style={{ borderColor: "rgba(0, 200, 255, 0.35)", marginBottom: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Storage, SQL Migrations, ONNX Models &amp; Server Paths</h3>
+            <p style={{ color: "var(--muted)", fontSize: "0.84rem", margin: "4px 0 0" }}>
+              Saved persistently in <code>data/system_paths.json</code>. Defaults match the current environment paths.
+            </p>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setEditingPaths((v) => !v)}
+            >
+              {editingPaths ? "Cancel Edit" : "Edit Paths"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={savingPaths}
+              onClick={() => void handleResetPaths()}
+            >
+              Reset Defaults
+            </button>
+          </div>
+        </div>
+
+        {pathForm && pathsResp && (
+          <form onSubmit={(e) => void handleSavePaths(e)} style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))", gap: 12 }}>
+              <div>
+                <label className="field-label">
+                  1. Local Disk Storage Root ({pathsResp.status.storage_exists ? "FOUND" : "NOT FOUND"})
+                </label>
+                <input
+                  className="input"
+                  disabled={!editingPaths}
+                  value={pathForm.storage_root}
+                  onChange={(e) => setPathForm({ ...pathForm, storage_root: e.target.value })}
+                  placeholder="./data/storage"
+                />
+                <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: 3 }}>
+                  Default: <code>{pathsResp.defaults.storage_root}</code>
+                </div>
+              </div>
+
+              <div>
+                <label className="field-label">
+                  2. SQL Migration Files Path ({pathsResp.status.migrations_exists ? "FOUND" : "NOT FOUND"})
+                </label>
+                <input
+                  className="input"
+                  disabled={!editingPaths}
+                  value={pathForm.migrations_path}
+                  onChange={(e) => setPathForm({ ...pathForm, migrations_path: e.target.value })}
+                  placeholder="./migrations"
+                />
+                <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: 3 }}>
+                  Default: <code>{pathsResp.defaults.migrations_path}</code>
+                </div>
+              </div>
+
+              <div>
+                <label className="field-label">
+                  3. ONNX Neural Network Models Path ({pathsResp.status.models_exists ? "FOUND" : "NOT FOUND"})
+                </label>
+                <input
+                  className="input"
+                  disabled={!editingPaths}
+                  value={pathForm.models_path}
+                  onChange={(e) => setPathForm({ ...pathForm, models_path: e.target.value })}
+                  placeholder="./models"
+                />
+                <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: 3 }}>
+                  Default: <code>{pathsResp.defaults.models_path}</code>
+                </div>
+              </div>
+
+              <div>
+                <label className="field-label">PostgreSQL Server URL / IP</label>
+                <input
+                  className="input"
+                  disabled={!editingPaths}
+                  value={pathForm.database_url}
+                  onChange={(e) => setPathForm({ ...pathForm, database_url: e.target.value })}
+                  placeholder="postgres://face_user:face_pass@localhost:5433/face_db"
+                />
+              </div>
+
+              <div>
+                <label className="field-label">Qdrant Vector Server URL / IP</label>
+                <input
+                  className="input"
+                  disabled={!editingPaths}
+                  value={pathForm.qdrant_url}
+                  onChange={(e) => setPathForm({ ...pathForm, qdrant_url: e.target.value })}
+                  placeholder="http://localhost:6334"
+                />
+              </div>
+            </div>
+
+            {editingPaths && (
+              <div style={{ display: "flex", gap: 10 }}>
+                <button type="submit" className="btn" disabled={savingPaths}>
+                  {savingPaths ? "Saving Paths..." : "Save Paths Permanently"}
+                </button>
+              </div>
+            )}
+          </form>
+        )}
+      </div>
+
+      <div className="card" style={{ borderColor: "rgba(32, 214, 160, 0.35)", marginBottom: 16 }}>
+        <h3 style={{ marginTop: 0 }}>Export All 3 Data Sources (Path or Remote Server IP)</h3>
+        <p style={{ color: "var(--muted)", fontSize: "0.84rem", marginTop: -4 }}>
+          Export your Storage Root (<code>faces/</code>, <code>raw/</code>, <code>investigations/</code>, etc.),
+          SQL Migrations + PostgreSQL snapshot, and ONNX Models to a local folder path (e.g.{" "}
+          <code>/home/purn/face_backup</code>) or remote SSH/rsync server IP (e.g.{" "}
+          <code>user@192.168.1.50:/backup/face</code>).
+        </p>
+
+        <form onSubmit={(e) => void handleExportData(e)} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <input
+            className="input"
+            value={exportTarget}
+            onChange={(e) => setExportTarget(e.target.value)}
+            placeholder="Enter local folder path (e.g. /home/purn/face_backup) or server IP (user@192.168.1.50:/backup/face)"
+          />
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 16, fontSize: "0.85rem" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={includeStorage} onChange={(e) => setIncludeStorage(e.target.checked)} />
+              <span>1. Storage Root (Photos, Videos, Crops, Cases)</span>
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={includeMigrations} onChange={(e) => setIncludeMigrations(e.target.checked)} />
+              <span>2. SQL Migrations &amp; PostgreSQL Snapshot</span>
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={includeModels} onChange={(e) => setIncludeModels(e.target.checked)} />
+              <span>3. ONNX Neural Network Models</span>
+            </label>
+          </div>
+
+          <div>
+            <button type="submit" className="btn" disabled={exportingData}>
+              {exportingData ? "Exporting Data..." : "Export Selected Data"}
+            </button>
+          </div>
+        </form>
+
+        {lastExport && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: "10px 12px",
+              borderRadius: 4,
+              background: "rgba(32, 214, 160, 0.08)",
+              border: "1px solid rgba(32, 214, 160, 0.35)",
+              fontSize: "0.82rem",
+              fontFamily: "'JetBrains Mono', monospace",
+            }}
+          >
+            <div>
+              EXPORTED TO: <strong>{lastExport.target}</strong> ({lastExport.is_remote ? "REMOTE" : "LOCAL"})
+            </div>
+            <div style={{ marginTop: 4 }}>
+              Storage: {lastExport.storage_files} files ({(lastExport.storage_bytes / (1024 * 1024)).toFixed(2)} MB) ·
+              Migrations: {lastExport.migrations_files} files · Models: {lastExport.models_files} files (
+              {(lastExport.models_bytes / (1024 * 1024)).toFixed(2)} MB)
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ borderColor: "rgba(139, 124, 255, 0.35)", marginBottom: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Storage Disk Usage Breakdown</h3>
+            <p style={{ color: "var(--muted)", fontSize: "0.84rem", margin: "4px 0 0" }}>
+              Inspect exact file counts and disk space used across <code>faces/</code>, <code>raw/</code>,{" "}
+              <code>frames/</code>, <code>investigations/</code>, <code>person_files/</code>, and <code>models/</code>.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={loadingStorage}
+            onClick={() => void refreshStorageUsage()}
+          >
+            {loadingStorage ? "Scanning Disk..." : "Scan Storage Usage"}
+          </button>
+        </div>
+
+        {storageUsage && (
+          <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="mono" style={{ fontSize: "0.8rem", color: "#00C8FF" }}>
+              TOTAL: {storageUsage.total_files.toLocaleString()} FILES ·{" "}
+              {(storageUsage.total_bytes / (1024 * 1024)).toFixed(2)} MB
+            </div>
+            {storageUsage.categories.map((cat) => {
+              const pct = storageUsage.total_bytes > 0 ? (cat.bytes / storageUsage.total_bytes) * 100 : 0;
+              return (
+                <div key={cat.key} style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, fontSize: "0.82rem" }}>
+                  <div style={{ minWidth: 180, flex: "0 1 240px" }}>{cat.label}</div>
+                  <div style={{ flex: "1 1 140px", height: 10, background: "#080B0F", border: "1px solid #263443", borderRadius: 3, overflow: "hidden" }}>
+                    <div style={{ width: `${pct}%`, height: "100%", background: "#00C8FF" }} />
+                  </div>
+                  <div className="mono" style={{ minWidth: 130, textAlign: "right", color: "var(--muted)" }}>
+                    {cat.files} files · {(cat.bytes / (1024 * 1024)).toFixed(2)} MB
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ borderColor: "rgba(244, 185, 66, 0.4)", marginBottom: 16 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Database &amp; Index Integrity Checker</h3>
+            <p style={{ color: "var(--muted)", fontSize: "0.84rem", margin: "4px 0 0" }}>
+              Scan for orphaned Qdrant vectors, missing image files on disk, and out-of-sync <code>face_count</code> values.
+            </p>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={recomputingCentroids}
+              onClick={async () => {
+                setRecomputingCentroids(true);
+                try {
+                  const res = await recomputeCentroids(userId);
+                  notify(
+                    `Updated ${res.updated_centroids} / ${res.total_persons} person centroid vectors in Qdrant.`,
+                    "ok"
+                  );
+                } catch (err) {
+                  notify((err as Error).message, "err");
+                } finally {
+                  setRecomputingCentroids(false);
+                }
+              }}
+            >
+              {recomputingCentroids ? "Computing Centroids..." : "Recompute Person Centroids"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={checkingIntegrity}
+              onClick={() => void handleCheckIntegrity()}
+            >
+              {checkingIntegrity ? "Scanning..." : "Run Integrity Check"}
+            </button>
+            {integrity && !integrity.healthy && (
+              <button
+                type="button"
+                className="btn"
+                disabled={repairingIntegrity}
+                onClick={() => void handleRepairIntegrity()}
+              >
+                {repairingIntegrity ? "Repairing..." : "Repair All Issues"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {integrity && (
+          <div
+            className="mono"
+            style={{
+              marginTop: 14,
+              padding: "12px",
+              borderRadius: 4,
+              background: integrity.healthy ? "rgba(32, 214, 160, 0.08)" : "rgba(244, 185, 66, 0.08)",
+              border: `1px solid ${integrity.healthy ? "rgba(32, 214, 160, 0.35)" : "rgba(244, 185, 66, 0.4)"}`,
+              fontSize: "0.8rem",
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+              gap: 8,
+            }}
+          >
+            <div>STATUS: <strong style={{ color: integrity.healthy ? "#20D6A0" : "#F4B942" }}>{integrity.healthy ? "HEALTHY" : "ISSUES FOUND"}</strong></div>
+            <div>DB FACES CHECKED: {integrity.db_faces_checked}</div>
+            <div>QDRANT VECTORS CHECKED: {integrity.qdrant_vectors_checked}</div>
+            <div>ORPHANED QDRANT VECTORS: <strong style={{ color: integrity.orphaned_qdrant_vectors > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.orphaned_qdrant_vectors}</strong></div>
+            <div>MISSING QDRANT VECTORS: <strong style={{ color: integrity.missing_qdrant_vectors > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.missing_qdrant_vectors}</strong></div>
+            <div>MISSING DISK FILES: <strong style={{ color: integrity.missing_disk_files > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.missing_disk_files}</strong></div>
+            <div>FACE COUNT MISMATCHES: <strong style={{ color: integrity.face_count_mismatches > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.face_count_mismatches}</strong></div>
+          </div>
+        )}
+      </div>
 
       <div className="card" style={{ borderColor: "rgba(239, 68, 68, 0.45)" }}>
         <h3 style={{ marginTop: 0, color: "#fca5a5" }}>

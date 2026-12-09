@@ -34,13 +34,32 @@ pub struct PersonRecord {
     pub user_id: Uuid,
     pub name: Option<String>,
     pub bio: Option<String>,
+    pub about: Option<String>,
     pub location: Option<String>,
     pub occupation: Option<String>,
     pub tags: Vec<String>,
+    pub social_links: String,
     pub primary_face_path: String,
     pub face_count: i32,
+    #[sqlx(default)]
+    pub is_watchlist: bool,
+    #[sqlx(default)]
+    pub watchlist_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct PersonFileRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub person_id: Uuid,
+    pub original_filename: String,
+    pub mime_type: String,
+    pub file_size: i64,
+    pub storage_path: String,
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -58,6 +77,102 @@ pub struct FaceRecord {
     pub det_confidence: f32,
     pub match_similarity: Option<f32>,
     pub frame_timestamp_ms: Option<i64>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct InvestigationRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub case_number: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub location: Option<String>,
+    pub lead_officer: Option<String>,
+    pub status: String,
+    pub diagram_json: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct InvestigationPersonRecord {
+    pub id: Uuid,
+    pub investigation_id: Uuid,
+    pub person_id: Uuid,
+    pub match_status: String,
+    pub similarity: Option<f32>,
+    pub source_filename: Option<String>,
+    pub note: Option<String>,
+    pub name: Option<String>,
+    pub primary_face_path: String,
+    pub occupation: Option<String>,
+    pub location: Option<String>,
+    pub face_count: i32,
+    #[sqlx(default)]
+    pub is_watchlist: bool,
+    #[sqlx(default)]
+    pub watchlist_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct InvestigationMediaRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub investigation_id: Uuid,
+    pub original_filename: String,
+    pub media_type: String,
+    pub mime_type: String,
+    pub storage_path: String,
+    pub detections_json: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct InvestigationEventRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub investigation_id: Uuid,
+    pub event_type: String,
+    pub summary: String,
+    pub metadata_json: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct PersonInvestigationBadge {
+    pub investigation_id: Uuid,
+    pub case_number: String,
+    pub title: String,
+    pub status: String,
+    pub match_status: String,
+    pub similarity: Option<f32>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct InvestigationDocumentRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub investigation_id: Uuid,
+    pub linked_person_id: Option<Uuid>,
+    pub original_filename: String,
+    pub mime_type: String,
+    pub file_size: i64,
+    pub storage_path: String,
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct InvestigationNoteRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub investigation_id: Uuid,
+    pub linked_person_id: Option<Uuid>,
+    pub title: String,
+    pub content: String,
     pub created_at: DateTime<Utc>,
 }
 
@@ -134,7 +249,9 @@ impl PostgresRepo {
     pub async fn connect(database_url: &str, max_connections: u32) -> AppResult<Self> {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
-            .min_connections(5)
+            .min_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .idle_timeout(std::time::Duration::from_secs(300))
             .connect(database_url)
             .await?;
 
@@ -143,10 +260,30 @@ impl PostgresRepo {
             r#"
             ALTER TABLE persons
                 ADD COLUMN IF NOT EXISTS bio TEXT,
+                ADD COLUMN IF NOT EXISTS about TEXT,
                 ADD COLUMN IF NOT EXISTS location TEXT,
                 ADD COLUMN IF NOT EXISTS occupation TEXT,
                 ADD COLUMN IF NOT EXISTS tags TEXT[] NOT NULL DEFAULT '{}',
+                ADD COLUMN IF NOT EXISTS social_links TEXT NOT NULL DEFAULT '[]',
                 ADD COLUMN IF NOT EXISTS linked_to_person_id UUID REFERENCES persons(id) ON DELETE SET NULL
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS person_files (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                person_id UUID NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+                original_filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                file_size BIGINT NOT NULL DEFAULT 0,
+                storage_path TEXT NOT NULL,
+                description TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
             "#,
         )
         .execute(&pool)
@@ -176,6 +313,141 @@ impl PostgresRepo {
         sqlx::query("ALTER TABLE faces ADD COLUMN IF NOT EXISTS frame_path TEXT")
             .execute(&pool)
             .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS investigations (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                case_number TEXT NOT NULL,
+                title TEXT NOT NULL,
+                description TEXT,
+                location TEXT,
+                lead_officer TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                diagram_json TEXT NOT NULL DEFAULT '{"nodes":[],"edges":[]}',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS investigation_persons (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                investigation_id UUID NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                person_id UUID NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+                match_status TEXT NOT NULL DEFAULT 'matched',
+                similarity REAL,
+                source_filename TEXT,
+                note TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (investigation_id, person_id)
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS investigation_documents (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                investigation_id UUID NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                linked_person_id UUID REFERENCES persons(id) ON DELETE SET NULL,
+                original_filename TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                file_size BIGINT NOT NULL DEFAULT 0,
+                storage_path TEXT NOT NULL,
+                description TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS investigation_notes (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                investigation_id UUID NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                linked_person_id UUID REFERENCES persons(id) ON DELETE SET NULL,
+                title TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS is_watchlist BOOLEAN NOT NULL DEFAULT FALSE")
+            .execute(&pool)
+            .await?;
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS watchlist_reason TEXT")
+            .execute(&pool)
+            .await?;
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS wiki_sync_status TEXT NOT NULL DEFAULT 'pending'")
+            .execute(&pool)
+            .await?;
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS wiki_synced_at TIMESTAMPTZ")
+            .execute(&pool)
+            .await?;
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS wiki_sync_error TEXT")
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            r#"
+            UPDATE persons
+            SET wiki_sync_status = 'synced',
+                wiki_synced_at = COALESCE(wiki_synced_at, updated_at)
+            WHERE wiki_sync_status = 'pending'
+              AND ('wikipedia' = ANY(tags) OR bio LIKE '%=== STRUCTURED PROFILE FACTS ===%')
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS investigation_media (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                investigation_id UUID NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                original_filename TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                storage_path TEXT NOT NULL,
+                detections_json TEXT NOT NULL DEFAULT '[]',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS investigation_events (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                investigation_id UUID NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                event_type TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
 
         Ok(Self { pool })
     }
@@ -509,7 +781,7 @@ impl PostgresRepo {
             r#"
             INSERT INTO persons (id, user_id, primary_face_path, face_count)
             VALUES ($1, $2, $3, 0)
-            RETURNING id, user_id, name, bio, location, occupation, tags,
+            RETURNING id, user_id, name, bio, about, location, occupation, tags, social_links,
                       primary_face_path, face_count, created_at, updated_at
             "#,
         )
@@ -538,8 +810,8 @@ impl PostgresRepo {
             r#"
             INSERT INTO persons (id, user_id, name, bio, location, occupation, tags, primary_face_path, face_count)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
-            RETURNING id, user_id, name, bio, location, occupation, tags,
-                      primary_face_path, face_count, created_at, updated_at
+            RETURNING id, user_id, name, bio, about, location, occupation, tags, social_links,
+                      primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
             "#,
         )
         .bind(person_id)
@@ -650,13 +922,14 @@ impl PostgresRepo {
 
         let rows = sqlx::query_as::<_, PersonRecord>(
             r#"
-            SELECT p.id, p.user_id, p.name, p.bio, p.location, p.occupation, p.tags,
+            SELECT p.id, p.user_id, p.name, p.bio, p.about, p.location, p.occupation, p.tags, p.social_links,
                    p.primary_face_path,
                    (p.face_count + COALESCE((
                        SELECT SUM(c.face_count)::INT
                        FROM persons c
                        WHERE c.linked_to_person_id = p.id AND c.user_id = $1
                    ), 0)) AS face_count,
+                   p.is_watchlist, p.watchlist_reason,
                    p.created_at, p.updated_at
             FROM persons p
             WHERE p.user_id = $1
@@ -665,8 +938,10 @@ impl PostgresRepo {
                 $2::TEXT IS NULL
                 OR p.name ILIKE $2
                 OR p.bio ILIKE $2
+                OR p.about ILIKE $2
                 OR p.location ILIKE $2
                 OR p.occupation ILIKE $2
+                OR p.social_links ILIKE $2
               )
             ORDER BY p.updated_at DESC
             LIMIT $3 OFFSET $4
@@ -685,8 +960,8 @@ impl PostgresRepo {
     pub async fn get_person(&self, person_id: Uuid, user_id: Uuid) -> AppResult<Option<PersonRecord>> {
         let row = sqlx::query_as::<_, PersonRecord>(
             r#"
-            SELECT id, user_id, name, bio, location, occupation, tags,
-                   primary_face_path, face_count, created_at, updated_at
+            SELECT id, user_id, name, bio, about, location, occupation, tags, social_links,
+                   primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
             FROM persons
             WHERE id = $1 AND user_id = $2
             "#,
@@ -735,41 +1010,122 @@ impl PostgresRepo {
         Ok(rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_person_details(
         &self,
         person_id: Uuid,
         user_id: Uuid,
         name: Option<&str>,
         bio: Option<&str>,
+        about: Option<&str>,
         location: Option<&str>,
         occupation: Option<&str>,
         tags: Option<&[String]>,
+        social_links: Option<&str>,
     ) -> AppResult<Option<PersonRecord>> {
         let row = sqlx::query_as::<_, PersonRecord>(
             r#"
             UPDATE persons
             SET name = COALESCE($3, name),
                 bio = COALESCE($4, bio),
-                location = COALESCE($5, location),
-                occupation = COALESCE($6, occupation),
-                tags = COALESCE($7, tags),
+                about = COALESCE($5, about),
+                location = COALESCE($6, location),
+                occupation = COALESCE($7, occupation),
+                tags = COALESCE($8, tags),
+                social_links = COALESCE($9, social_links),
                 updated_at = NOW()
             WHERE id = $1 AND user_id = $2
-            RETURNING id, user_id, name, bio, location, occupation, tags,
-                      primary_face_path, face_count, created_at, updated_at
+            RETURNING id, user_id, name, bio, about, location, occupation, tags, social_links,
+                      primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
             "#,
         )
         .bind(person_id)
         .bind(user_id)
         .bind(name)
         .bind(bio)
+        .bind(about)
         .bind(location)
         .bind(occupation)
         .bind(tags)
+        .bind(social_links)
         .fetch_optional(&self.pool)
         .await?;
 
         Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_person_file(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        person_id: Uuid,
+        original_filename: &str,
+        mime_type: &str,
+        file_size: i64,
+        storage_path: &str,
+        description: Option<&str>,
+    ) -> AppResult<PersonFileRecord> {
+        let rec = sqlx::query_as::<_, PersonFileRecord>(
+            r#"
+            INSERT INTO person_files (
+                id, user_id, person_id, original_filename, mime_type, file_size, storage_path, description
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id, user_id, person_id, original_filename, mime_type, file_size, storage_path, description, created_at
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(person_id)
+        .bind(original_filename)
+        .bind(mime_type)
+        .bind(file_size)
+        .bind(storage_path)
+        .bind(description)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(rec)
+    }
+
+    pub async fn list_person_files(
+        &self,
+        person_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Vec<PersonFileRecord>> {
+        let rows = sqlx::query_as::<_, PersonFileRecord>(
+            r#"
+            SELECT id, user_id, person_id, original_filename, mime_type, file_size, storage_path, description, created_at
+            FROM person_files
+            WHERE person_id = $1 AND user_id = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(person_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows)
+    }
+
+    pub async fn delete_person_file(
+        &self,
+        file_id: Uuid,
+        person_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Option<String>> {
+        let path: Option<String> = sqlx::query_scalar(
+            "DELETE FROM person_files WHERE id = $1 AND person_id = $2 AND user_id = $3 RETURNING storage_path",
+        )
+        .bind(file_id)
+        .bind(person_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(path)
     }
 
     /// Delete a person profile and all its faces, returning Qdrant point IDs & crop paths for cleanup.
@@ -782,6 +1138,14 @@ impl PostgresRepo {
 
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT qdrant_point_id, crop_path FROM faces WHERE person_id = $1 AND user_id = $2",
+        )
+        .bind(person_id)
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let file_paths: Vec<String> = sqlx::query_scalar(
+            "SELECT storage_path FROM person_files WHERE person_id = $1 AND user_id = $2",
         )
         .bind(person_id)
         .bind(user_id)
@@ -801,7 +1165,8 @@ impl PostgresRepo {
         }
 
         let point_ids = rows.iter().map(|(pid, _)| *pid).collect();
-        let crop_paths = rows.into_iter().map(|(_, path)| path).collect();
+        let mut crop_paths: Vec<String> = rows.into_iter().map(|(_, path)| path).collect();
+        crop_paths.extend(file_paths);
         Ok(Some((point_ids, crop_paths)))
     }
 
@@ -1066,8 +1431,8 @@ impl PostgresRepo {
     ) -> AppResult<Option<PersonRecord>> {
         let row = sqlx::query_as::<_, PersonRecord>(
             r#"
-            SELECT p.id, p.user_id, p.name, p.bio, p.location, p.occupation, p.tags,
-                   p.primary_face_path, p.face_count, p.created_at, p.updated_at
+            SELECT p.id, p.user_id, p.name, p.bio, p.about, p.location, p.occupation, p.tags, p.social_links,
+                   p.primary_face_path, p.face_count, p.is_watchlist, p.watchlist_reason, p.created_at, p.updated_at
             FROM persons orig
             JOIN persons p ON p.id = COALESCE(orig.linked_to_person_id, orig.id)
             WHERE orig.id = $1 AND orig.user_id = $2 AND p.user_id = $2
@@ -1261,8 +1626,8 @@ impl PostgresRepo {
             UPDATE persons
             SET primary_face_path = $3, updated_at = NOW()
             WHERE id = $1 AND user_id = $2
-            RETURNING id, user_id, name, bio, location, occupation, tags,
-                      primary_face_path, face_count, created_at, updated_at
+            RETURNING id, user_id, name, bio, about, location, occupation, tags, social_links,
+                      primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
             "#,
         )
         .bind(person_id)
@@ -1274,36 +1639,519 @@ impl PostgresRepo {
         Ok(updated)
     }
 
-    /// Return one representative Qdrant point ID per main person for duplicate scanning.
+    /// Return one representative Qdrant point ID per main person for duplicate scanning (single SQL query).
     pub async fn list_person_sample_points(
         &self,
         user_id: Uuid,
         limit: i64,
     ) -> AppResult<Vec<(PersonRecord, Uuid)>> {
-        let persons = self.list_persons(user_id, None, limit, 0).await?;
-        let mut out = Vec::with_capacity(persons.len());
-        for p in persons {
-            let pt: Option<Uuid> = sqlx::query_scalar(
-                r#"
-                SELECT f.qdrant_point_id
-                FROM faces f
-                WHERE f.user_id = $1
-                  AND (f.person_id = $2 OR f.person_id IN (
-                      SELECT id FROM persons WHERE linked_to_person_id = $2 AND user_id = $1
-                  ))
-                ORDER BY f.created_at DESC
-                LIMIT 1
-                "#,
-            )
+        #[derive(sqlx::FromRow)]
+        struct PersonWithPoint {
+            #[sqlx(flatten)]
+            person: PersonRecord,
+            qdrant_point_id: Uuid,
+        }
+
+        let rows = sqlx::query_as::<_, PersonWithPoint>(
+            r#"
+            SELECT DISTINCT ON (p.id)
+                   p.id, p.user_id, p.name, p.bio, p.about, p.location, p.occupation, p.tags, p.social_links,
+                   p.primary_face_path, p.face_count, p.is_watchlist, p.watchlist_reason, p.created_at, p.updated_at,
+                   f.qdrant_point_id
+            FROM persons p
+            JOIN faces f ON f.user_id = p.user_id AND f.person_id = p.id
+            WHERE p.user_id = $1 AND p.linked_to_person_id IS NULL
+            ORDER BY p.id, f.created_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows.into_iter().map(|r| (r.person, r.qdrant_point_id)).collect())
+    }
+
+    // --- Investigations ---
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_investigation(
+        &self,
+        user_id: Uuid,
+        case_number: &str,
+        title: &str,
+        description: Option<&str>,
+        location: Option<&str>,
+        lead_officer: Option<&str>,
+        status: &str,
+    ) -> AppResult<InvestigationRecord> {
+        let rec = sqlx::query_as::<_, InvestigationRecord>(
+            r#"
+            INSERT INTO investigations (user_id, case_number, title, description, location, lead_officer, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, user_id, case_number, title, description, location, lead_officer, status, diagram_json, created_at, updated_at
+            "#,
+        )
+        .bind(user_id)
+        .bind(case_number)
+        .bind(title)
+        .bind(description)
+        .bind(location)
+        .bind(lead_officer)
+        .bind(status)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(rec)
+    }
+
+    pub async fn list_investigations(&self, user_id: Uuid) -> AppResult<Vec<InvestigationRecord>> {
+        let rows = sqlx::query_as::<_, InvestigationRecord>(
+            r#"
+            SELECT id, user_id, case_number, title, description, location, lead_officer, status, diagram_json, created_at, updated_at
+            FROM investigations
+            WHERE user_id = $1
+            ORDER BY updated_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_investigation(&self, id: Uuid, user_id: Uuid) -> AppResult<Option<InvestigationRecord>> {
+        let row = sqlx::query_as::<_, InvestigationRecord>(
+            r#"
+            SELECT id, user_id, case_number, title, description, location, lead_officer, status, diagram_json, created_at, updated_at
+            FROM investigations
+            WHERE id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_investigation(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        title: Option<&str>,
+        description: Option<&str>,
+        location: Option<&str>,
+        lead_officer: Option<&str>,
+        status: Option<&str>,
+        diagram_json: Option<&str>,
+    ) -> AppResult<Option<InvestigationRecord>> {
+        let row = sqlx::query_as::<_, InvestigationRecord>(
+            r#"
+            UPDATE investigations
+            SET title = COALESCE($3, title),
+                description = COALESCE($4, description),
+                location = COALESCE($5, location),
+                lead_officer = COALESCE($6, lead_officer),
+                status = COALESCE($7, status),
+                diagram_json = COALESCE($8, diagram_json),
+                updated_at = NOW()
+            WHERE id = $1 AND user_id = $2
+            RETURNING id, user_id, case_number, title, description, location, lead_officer, status, diagram_json, created_at, updated_at
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(title)
+        .bind(description)
+        .bind(location)
+        .bind(lead_officer)
+        .bind(status)
+        .bind(diagram_json)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn delete_investigation(&self, id: Uuid, user_id: Uuid) -> AppResult<Option<Vec<String>>> {
+        let doc_paths: Vec<String> = sqlx::query_scalar(
+            "SELECT storage_path FROM investigation_documents WHERE investigation_id = $1 AND user_id = $2",
+        )
+        .bind(id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let res = sqlx::query("DELETE FROM investigations WHERE id = $1 AND user_id = $2")
+            .bind(id)
             .bind(user_id)
-            .bind(p.id)
-            .fetch_optional(&self.pool)
+            .execute(&self.pool)
             .await?;
 
-            if let Some(point_id) = pt {
-                out.push((p, point_id));
-            }
+        if res.rows_affected() == 0 {
+            return Ok(None);
         }
-        Ok(out)
+        Ok(Some(doc_paths))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_investigation_person(
+        &self,
+        user_id: Uuid,
+        investigation_id: Uuid,
+        person_id: Uuid,
+        match_status: &str,
+        similarity: Option<f32>,
+        source_filename: Option<&str>,
+        note: Option<&str>,
+    ) -> AppResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO investigation_persons (user_id, investigation_id, person_id, match_status, similarity, source_filename, note)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (investigation_id, person_id)
+            DO UPDATE SET
+                similarity = COALESCE(EXCLUDED.similarity, investigation_persons.similarity),
+                source_filename = COALESCE(EXCLUDED.source_filename, investigation_persons.source_filename),
+                note = COALESCE(EXCLUDED.note, investigation_persons.note)
+            "#,
+        )
+        .bind(user_id)
+        .bind(investigation_id)
+        .bind(person_id)
+        .bind(match_status)
+        .bind(similarity)
+        .bind(source_filename)
+        .bind(note)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_investigation_persons(
+        &self,
+        investigation_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Vec<InvestigationPersonRecord>> {
+        let rows = sqlx::query_as::<_, InvestigationPersonRecord>(
+            r#"
+            SELECT ip.id, ip.investigation_id, ip.person_id, ip.match_status, ip.similarity,
+                   ip.source_filename, ip.note,
+                   p.name, p.primary_face_path, p.occupation, p.location, p.face_count,
+                   p.is_watchlist, p.watchlist_reason,
+                   ip.created_at
+            FROM investigation_persons ip
+            JOIN persons p ON p.id = ip.person_id
+            WHERE ip.investigation_id = $1 AND ip.user_id = $2
+            ORDER BY ip.created_at DESC
+            "#,
+        )
+        .bind(investigation_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn remove_investigation_person(
+        &self,
+        investigation_id: Uuid,
+        person_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "DELETE FROM investigation_persons WHERE investigation_id = $1 AND person_id = $2 AND user_id = $3",
+        )
+        .bind(investigation_id)
+        .bind(person_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_person_investigations(
+        &self,
+        person_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Vec<PersonInvestigationBadge>> {
+        let rows = sqlx::query_as::<_, PersonInvestigationBadge>(
+            r#"
+            SELECT i.id AS investigation_id, i.case_number, i.title, i.status,
+                   ip.match_status, ip.similarity, ip.note
+            FROM investigation_persons ip
+            JOIN investigations i ON i.id = ip.investigation_id
+            WHERE ip.person_id = $1 AND ip.user_id = $2
+            ORDER BY i.updated_at DESC
+            "#,
+        )
+        .bind(person_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_investigation_document(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        investigation_id: Uuid,
+        linked_person_id: Option<Uuid>,
+        original_filename: &str,
+        mime_type: &str,
+        file_size: i64,
+        storage_path: &str,
+        description: Option<&str>,
+    ) -> AppResult<InvestigationDocumentRecord> {
+        let rec = sqlx::query_as::<_, InvestigationDocumentRecord>(
+            r#"
+            INSERT INTO investigation_documents (
+                id, user_id, investigation_id, linked_person_id, original_filename, mime_type, file_size, storage_path, description
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING id, user_id, investigation_id, linked_person_id, original_filename, mime_type, file_size, storage_path, description, created_at
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(investigation_id)
+        .bind(linked_person_id)
+        .bind(original_filename)
+        .bind(mime_type)
+        .bind(file_size)
+        .bind(storage_path)
+        .bind(description)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(rec)
+    }
+
+    pub async fn list_investigation_documents(
+        &self,
+        investigation_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Vec<InvestigationDocumentRecord>> {
+        let rows = sqlx::query_as::<_, InvestigationDocumentRecord>(
+            r#"
+            SELECT id, user_id, investigation_id, linked_person_id, original_filename, mime_type, file_size, storage_path, description, created_at
+            FROM investigation_documents
+            WHERE investigation_id = $1 AND user_id = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(investigation_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn delete_investigation_document(
+        &self,
+        doc_id: Uuid,
+        investigation_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Option<String>> {
+        let path: Option<String> = sqlx::query_scalar(
+            "DELETE FROM investigation_documents WHERE id = $1 AND investigation_id = $2 AND user_id = $3 RETURNING storage_path",
+        )
+        .bind(doc_id)
+        .bind(investigation_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(path)
+    }
+
+    pub async fn insert_investigation_note(
+        &self,
+        user_id: Uuid,
+        investigation_id: Uuid,
+        linked_person_id: Option<Uuid>,
+        title: &str,
+        content: &str,
+    ) -> AppResult<InvestigationNoteRecord> {
+        let rec = sqlx::query_as::<_, InvestigationNoteRecord>(
+            r#"
+            INSERT INTO investigation_notes (user_id, investigation_id, linked_person_id, title, content)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING id, user_id, investigation_id, linked_person_id, title, content, created_at
+            "#,
+        )
+        .bind(user_id)
+        .bind(investigation_id)
+        .bind(linked_person_id)
+        .bind(title)
+        .bind(content)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(rec)
+    }
+
+    pub async fn list_investigation_notes(
+        &self,
+        investigation_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Vec<InvestigationNoteRecord>> {
+        let rows = sqlx::query_as::<_, InvestigationNoteRecord>(
+            r#"
+            SELECT id, user_id, investigation_id, linked_person_id, title, content, created_at
+            FROM investigation_notes
+            WHERE investigation_id = $1 AND user_id = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(investigation_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn delete_investigation_note(
+        &self,
+        note_id: Uuid,
+        investigation_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "DELETE FROM investigation_notes WHERE id = $1 AND investigation_id = $2 AND user_id = $3",
+        )
+        .bind(note_id)
+        .bind(investigation_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_person_watchlist(
+        &self,
+        person_id: Uuid,
+        user_id: Uuid,
+        is_watchlist: bool,
+        watchlist_reason: Option<&str>,
+    ) -> AppResult<Option<PersonRecord>> {
+        let row = sqlx::query_as::<_, PersonRecord>(
+            r#"
+            UPDATE persons
+            SET is_watchlist = $3,
+                watchlist_reason = CASE WHEN $3 THEN $4 ELSE NULL END,
+                updated_at = NOW()
+            WHERE id = $1 AND user_id = $2
+            RETURNING id, user_id, name, bio, about, location, occupation, tags, social_links,
+                      primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
+            "#,
+        )
+        .bind(person_id)
+        .bind(user_id)
+        .bind(is_watchlist)
+        .bind(watchlist_reason)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_investigation_media(
+        &self,
+        id: Uuid,
+        user_id: Uuid,
+        investigation_id: Uuid,
+        original_filename: &str,
+        media_type: &str,
+        mime_type: &str,
+        storage_path: &str,
+        detections_json: &str,
+    ) -> AppResult<InvestigationMediaRecord> {
+        let rec = sqlx::query_as::<_, InvestigationMediaRecord>(
+            r#"
+            INSERT INTO investigation_media
+                (id, user_id, investigation_id, original_filename, media_type, mime_type, storage_path, detections_json)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING id, user_id, investigation_id, original_filename, media_type, mime_type, storage_path, detections_json, created_at
+            "#,
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(investigation_id)
+        .bind(original_filename)
+        .bind(media_type)
+        .bind(mime_type)
+        .bind(storage_path)
+        .bind(detections_json)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(rec)
+    }
+
+    pub async fn list_investigation_media(
+        &self,
+        investigation_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Vec<InvestigationMediaRecord>> {
+        let rows = sqlx::query_as::<_, InvestigationMediaRecord>(
+            r#"
+            SELECT id, user_id, investigation_id, original_filename, media_type, mime_type, storage_path, detections_json, created_at
+            FROM investigation_media
+            WHERE investigation_id = $1 AND user_id = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(investigation_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn insert_investigation_event(
+        &self,
+        user_id: Uuid,
+        investigation_id: Uuid,
+        event_type: &str,
+        summary: &str,
+        metadata_json: &str,
+    ) -> AppResult<InvestigationEventRecord> {
+        let rec = sqlx::query_as::<_, InvestigationEventRecord>(
+            r#"
+            INSERT INTO investigation_events (id, user_id, investigation_id, event_type, summary, metadata_json)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING id, user_id, investigation_id, event_type, summary, metadata_json, created_at
+            "#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(investigation_id)
+        .bind(event_type)
+        .bind(summary)
+        .bind(metadata_json)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(rec)
+    }
+
+    pub async fn list_investigation_events(
+        &self,
+        investigation_id: Uuid,
+        user_id: Uuid,
+    ) -> AppResult<Vec<InvestigationEventRecord>> {
+        let rows = sqlx::query_as::<_, InvestigationEventRecord>(
+            r#"
+            SELECT id, user_id, investigation_id, event_type, summary, metadata_json, created_at
+            FROM investigation_events
+            WHERE investigation_id = $1 AND user_id = $2
+            ORDER BY created_at DESC
+            LIMIT 250
+            "#,
+        )
+        .bind(investigation_id)
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 }

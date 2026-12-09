@@ -1,3 +1,4 @@
+mod actors_import;
 mod api;
 mod config;
 mod db;
@@ -55,6 +56,48 @@ async fn main() -> anyhow::Result<()> {
     )?);
 
     let settings = Arc::new(RwLock::new(RuntimeSettings::from(&cfg)));
+
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--import-actors") {
+        let raw_dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("/home/purn/datasets/movie/India_Actors_Dataset");
+        let external_user_id = args
+            .iter()
+            .position(|a| a == "--user-id")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+            .unwrap_or("user_1");
+        let sync_wiki = args.iter().any(|a| a == "--sync-wiki");
+
+        let app_state_opt = if sync_wiki {
+            Some(AppState {
+                config: cfg.clone(),
+                settings: Arc::clone(&settings),
+                pg: pg.clone(),
+                qdrant: qdrant.clone(),
+                storage: storage.clone(),
+                ml: Arc::clone(&ml),
+                staging: Arc::new(RwLock::new(HashMap::new())),
+            })
+        } else {
+            None
+        };
+
+        actors_import::run_actors_import(
+            pg,
+            qdrant,
+            storage,
+            ml,
+            std::path::Path::new(raw_dir),
+            external_user_id,
+            sync_wiki,
+            app_state_opt,
+        )
+        .await?;
+        return Ok(());
+    }
 
     let worker_ctx = Arc::new(WorkerContext {
         config: cfg.clone(),

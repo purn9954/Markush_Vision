@@ -73,8 +73,17 @@ impl FacePipeline {
         img: &DynamicImage,
         cfg: Option<&DetectConfig>,
     ) -> AppResult<Vec<ExtractedFace>> {
+        self.process_image_with_options(img, cfg, false)
+    }
+
+    pub fn process_image_with_options(
+        &self,
+        img: &DynamicImage,
+        cfg: Option<&DetectConfig>,
+        crowd_mode: bool,
+    ) -> AppResult<Vec<ExtractedFace>> {
         let detections = match cfg {
-            Some(c) => self.detector.detect_with_config(img, c)?,
+            Some(c) => self.detector.detect_with_crowd_mode(img, c, crowd_mode)?,
             None => self.detector.detect(img)?,
         };
 

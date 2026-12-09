@@ -67,13 +67,25 @@ impl ScrfdDetector {
         img: &DynamicImage,
         cfg: &DetectConfig,
     ) -> AppResult<Vec<FaceDetection>> {
+        self.detect_with_crowd_mode(img, cfg, false)
+    }
+
+    /// Detects faces with optional High-Recall Crowd Mode:
+    /// when `crowd_mode` is true and image > 900px, always runs the 2x2 overlapping tiled pass
+    /// even if pass 1 already found foreground faces, then merges via global NMS.
+    pub fn detect_with_crowd_mode(
+        &self,
+        img: &DynamicImage,
+        cfg: &DetectConfig,
+        crowd_mode: bool,
+    ) -> AppResult<Vec<FaceDetection>> {
         let (orig_w, orig_h) = img.dimensions();
         if orig_w == 0 || orig_h == 0 {
             return Ok(vec![]);
         }
 
         let pass1 = self.run_single_pass(img, cfg)?;
-        if !pass1.is_empty() || (orig_w <= 900 && orig_h <= 900) {
+        if (!crowd_mode && !pass1.is_empty()) || (orig_w <= 900 && orig_h <= 900) {
             return Ok(pass1);
         }
 
@@ -87,7 +99,7 @@ impl ScrfdDetector {
             (orig_w.saturating_sub(tile_w), orig_h.saturating_sub(tile_h)),
         ];
 
-        let mut combined = Vec::new();
+        let mut combined = pass1;
         for (ox, oy) in offsets {
             let cw = tile_w.min(orig_w - ox).max(1);
             let ch = tile_h.min(orig_h - oy).max(1);

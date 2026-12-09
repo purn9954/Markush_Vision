@@ -242,14 +242,7 @@ export function HistoryPage({ userId }: { userId: string }) {
               }
             />
           ) : (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "minmax(250px, 310px) 1fr",
-                gap: 16,
-                alignItems: "start",
-              }}
-            >
+            <div className="split-sidebar">
               {/* Saved Match List */}
               <div className="card" style={{ padding: 10, maxHeight: 720, overflowY: "auto" }}>
                 <div className="field-label" style={{ padding: "4px 6px" }}>
@@ -363,14 +356,7 @@ export function HistoryPage({ userId }: { userId: string }) {
                     </button>
                   </div>
 
-                  <div
-                    style={{
-                      display: "grid",
-                      gridTemplateColumns: "minmax(280px, 1.1fr) minmax(280px, 1fr)",
-                      gap: 18,
-                      alignItems: "start",
-                    }}
-                  >
+                  <div className="split-2col">
                     {/* Left: Saved Photo with FaceDetectionOverlay + Face Strip */}
                     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                       {activeItem.imageDataUrl ? (

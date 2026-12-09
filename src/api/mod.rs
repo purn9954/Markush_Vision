@@ -1,8 +1,11 @@
 pub mod admin;
 pub mod health;
+pub mod investigations;
+pub mod jobs;
 pub mod media;
 pub mod persons;
 pub mod search;
+pub mod web_archive;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -26,6 +29,7 @@ use crate::error::{AppError, AppResult};
 use crate::ml::{ExtractedFace, FacePipeline};
 use crate::storage::StorageService;
 
+#[derive(Clone)]
 pub struct StagedUpload {
     pub user_id: Uuid,
     pub filename: String,
@@ -95,6 +99,18 @@ pub fn build_router(state: AppState) -> Router {
             post(persons::suggest_duplicates),
         )
         .route(
+            "/api/v1/persons/co-appearances",
+            get(persons::discover_co_appearances),
+        )
+        .route(
+            "/api/v1/persons/co-appearances/auto-link",
+            post(persons::auto_link_co_appearances),
+        )
+        .route(
+            "/api/v1/persons/:id/co-appearances",
+            get(persons::get_person_co_appearances),
+        )
+        .route(
             "/api/v1/persons/:id",
             get(persons::get_person_detail)
                 .patch(persons::update_person)
@@ -109,16 +125,97 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/persons/:id/links/:target_id",
             delete(persons::unlink_person),
         )
+        .route("/api/v1/persons/:id/files", post(persons::upload_person_file))
+        .route(
+            "/api/v1/persons/:id/files/:file_id",
+            delete(persons::delete_person_file),
+        )
+        .route("/api/v1/persons/:id/import-wikipedia", post(persons::import_wikipedia_profile))
+        .route("/api/v1/persons/:id/faces", post(persons::add_person_face_photos))
+        .route(
+            "/api/v1/investigations",
+            get(investigations::list_investigations).post(investigations::create_investigation),
+        )
+        .route(
+            "/api/v1/investigations/:id",
+            get(investigations::get_investigation_detail)
+                .patch(investigations::update_investigation)
+                .delete(investigations::delete_investigation),
+        )
+        .route(
+            "/api/v1/investigations/:id/analyze",
+            post(investigations::analyze_investigation_media),
+        )
+        .route(
+            "/api/v1/investigations/:id/approve",
+            post(investigations::approve_investigation_faces),
+        )
+        .route(
+            "/api/v1/investigations/:id/persons",
+            post(investigations::link_person_to_investigation),
+        )
+        .route(
+            "/api/v1/investigations/:id/persons/:person_id",
+            delete(investigations::unlink_person_from_investigation),
+        )
+        .route(
+            "/api/v1/investigations/:id/documents",
+            post(investigations::upload_investigation_document),
+        )
+        .route(
+            "/api/v1/investigations/:id/documents/:doc_id",
+            delete(investigations::delete_investigation_document),
+        )
+        .route(
+            "/api/v1/investigations/:id/notes",
+            post(investigations::create_investigation_note),
+        )
+        .route(
+            "/api/v1/investigations/:id/notes/:note_id",
+            delete(investigations::delete_investigation_note),
+        )
+        .route(
+            "/api/v1/persons/:id/watchlist",
+            patch(persons::set_watchlist),
+        )
+        .route(
+            "/api/v1/persons/:id/web-search",
+            post(web_archive::web_search_for_person),
+        )
+        .route(
+            "/api/v1/persons/:id/web-apply",
+            post(web_archive::apply_web_search_to_person),
+        )
         .route(
             "/api/v1/persons/:main_id/merge/:child_id",
             post(persons::merge_person),
         )
         .route("/api/v1/faces/:id", delete(persons::delete_face))
         .route("/api/v1/search/face", post(search::search_by_face))
+        .route("/api/v1/search/compare", post(search::compare_faces))
+        .route("/api/v1/jobs", get(jobs::list_jobs))
+        .route("/api/v1/jobs/retry-all-failed", post(jobs::retry_all_failed))
+        .route("/api/v1/jobs/:media_id/retry", post(jobs::retry_job))
+        .route("/api/v1/jobs/:job_id/cancel", post(jobs::cancel_job))
+        .route("/api/v1/wiki-sync/status", get(web_archive::get_wiki_sync_status))
+        .route("/api/v1/wiki-sync/start", post(web_archive::start_wiki_sync))
+        .route("/api/v1/wiki-sync/pause", post(web_archive::pause_wiki_sync))
+        .route("/api/v1/wiki-sync/stop", post(web_archive::stop_wiki_sync))
+        .route("/api/v1/wiki-sync/retry-failed", post(web_archive::retry_failed_wiki_sync))
         .route(
             "/api/v1/settings",
             get(admin::get_settings).patch(admin::update_settings),
         )
+        .route(
+            "/api/v1/admin/paths",
+            get(admin::get_paths).put(admin::save_paths),
+        )
+        .route("/api/v1/admin/paths/reset", post(admin::reset_paths))
+        .route("/api/v1/admin/export-data", post(admin::export_data))
+        .route("/api/v1/admin/storage-usage", get(admin::get_storage_usage))
+        .route("/api/v1/admin/integrity", get(admin::check_integrity))
+        .route("/api/v1/admin/integrity/repair", post(admin::repair_integrity))
+        .route("/api/v1/admin/recompute-centroids", post(admin::recompute_centroids))
         .route("/api/v1/admin/reset-all", delete(admin::reset_all_data))
         .nest_service("/storage", ServeDir::new(storage_root))
         .layer(DefaultBodyLimit::max(max_body))

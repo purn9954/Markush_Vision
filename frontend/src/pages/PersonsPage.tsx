@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import {
+  CoAppearancePair,
   DuplicateSuggestion,
   PersonRecord,
+  autoLinkCoAppearances,
   deletePerson,
+  discoverCoAppearances,
+  linkPersonById,
   listPersons,
   mergePersons,
   storageUrl,
@@ -30,6 +34,9 @@ export function PersonsPage({ userId }: { userId: string }) {
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [scanningDupes, setScanningDupes] = useState(false);
   const [suggestions, setSuggestions] = useState<DuplicateSuggestion[] | null>(null);
+  const [coAppearances, setCoAppearances] = useState<CoAppearancePair[] | null>(null);
+  const [scanningCo, setScanningCo] = useState(false);
+  const [autoLinkingCo, setAutoLinkingCo] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [confirmState, setConfirmState] = useState<
@@ -152,6 +159,42 @@ export function PersonsPage({ userId }: { userId: string }) {
     }
   }
 
+  async function handleDiscoverCoAppearances() {
+    setScanningCo(true);
+    setGlobalLoading(true);
+    try {
+      const pairs = await discoverCoAppearances(userId);
+      setCoAppearances(pairs);
+      notify(
+        pairs.length === 0
+          ? "No shared-media co-appearances found yet."
+          : `Found ${pairs.length} co-appearing pair(s) across media.`,
+        "info"
+      );
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setScanningCo(false);
+      setGlobalLoading(false);
+    }
+  }
+
+  async function handleAutoLinkAllCo() {
+    setAutoLinkingCo(true);
+    setGlobalLoading(true);
+    try {
+      const res = await autoLinkCoAppearances(userId, 1);
+      notify(`Auto-linked ${res.linked_pairs_count} co-appearing pair(s) into Relationship Graphs.`, "ok");
+      const refreshed = await discoverCoAppearances(userId);
+      setCoAppearances(refreshed);
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setAutoLinkingCo(false);
+      setGlobalLoading(false);
+    }
+  }
+
   async function handleFindDuplicates() {
     setScanningDupes(true);
     setGlobalLoading(true);
@@ -271,6 +314,13 @@ export function PersonsPage({ userId }: { userId: string }) {
         <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
           <button
             className="btn btn-secondary"
+            onClick={() => void handleDiscoverCoAppearances()}
+            disabled={scanningCo}
+          >
+            {scanningCo ? "Scanning Media..." : "Who Appears Together"}
+          </button>
+          <button
+            className="btn btn-secondary"
             onClick={() => void handleFindDuplicates()}
             disabled={scanningDupes}
           >
@@ -284,6 +334,113 @@ export function PersonsPage({ userId }: { userId: string }) {
           </Link>
         </div>
       </div>
+
+      {coAppearances && (
+        <div className="card panel-accent" style={{ marginBottom: 16 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+            <div>
+              <h3 style={{ margin: 0 }}>Who Appears Together ({coAppearances.length})</h3>
+              <div style={{ fontSize: "0.82rem", color: "var(--muted)" }}>
+                Indexed profiles detected together in the same photos or videos.
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              {coAppearances.some((p) => !p.already_linked) && (
+                <button className="btn" disabled={autoLinkingCo} onClick={() => void handleAutoLinkAllCo()}>
+                  {autoLinkingCo ? "Linking..." : "Auto-Link All Unlinked"}
+                </button>
+              )}
+              <button className="btn btn-secondary" onClick={() => setCoAppearances(null)}>
+                Close
+              </button>
+            </div>
+          </div>
+
+          {coAppearances.length === 0 ? (
+            <div style={{ color: "var(--muted)", fontSize: "0.86rem" }}>
+              No shared-media co-appearances found yet.
+            </div>
+          ) : (
+            <div style={{ display: "grid", gap: 10 }}>
+              {coAppearances.map((pair) => (
+                <div
+                  key={`${pair.person_a.id}-${pair.person_b.id}`}
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    padding: 12,
+                    borderRadius: 6,
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <img
+                      src={storageUrl(pair.person_a.primary_face_path)}
+                      alt=""
+                      style={{ width: 48, height: 48, borderRadius: 6, objectFit: "cover" }}
+                    />
+                    <span style={{ fontWeight: 700, color: "#20D6A0" }}>↔</span>
+                    <img
+                      src={storageUrl(pair.person_b.primary_face_path)}
+                      alt=""
+                      style={{ width: 48, height: 48, borderRadius: 6, objectFit: "cover" }}
+                    />
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: "0.9rem" }}>
+                        <Link to={`/persons/${pair.person_a.id}`} style={{ color: "var(--text)", textDecoration: "none" }}>
+                          {pair.person_a.name ?? "Unnamed"}
+                        </Link>
+                        {" & "}
+                        <Link to={`/persons/${pair.person_b.id}`} style={{ color: "var(--text)", textDecoration: "none" }}>
+                          {pair.person_b.name ?? "Unnamed"}
+                        </Link>
+                      </div>
+                      <div style={{ fontSize: "0.78rem", color: "var(--muted)" }}>
+                        Shared Media: <strong>{pair.shared_media_count}</strong>
+                        {pair.sample_filenames.length > 0 ? ` (${pair.sample_filenames.slice(0, 2).join(", ")})` : ""}
+                      </div>
+                    </div>
+                  </div>
+                  <div>
+                    {pair.already_linked ? (
+                      <span className="badge completed">Linked in Graph</span>
+                    ) : (
+                      <button
+                        className="btn btn-secondary"
+                        onClick={() => {
+                          void (async () => {
+                            try {
+                              await linkPersonById(userId, pair.person_a.id, pair.person_b.id, "Co-Appears With");
+                              setCoAppearances((prev) =>
+                                prev
+                                  ? prev.map((x) =>
+                                      x.person_a.id === pair.person_a.id && x.person_b.id === pair.person_b.id
+                                        ? { ...x, already_linked: true }
+                                        : x
+                                    )
+                                  : prev
+                              );
+                              notify("Linked Co-Appears With in Relationship Graph.", "ok");
+                            } catch (err) {
+                              notify((err as Error).message, "err");
+                            }
+                          })();
+                        }}
+                      >
+                        + Link Co-Appears With
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {suggestions && (
         <div className="card panel-accent">

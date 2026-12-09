@@ -382,7 +382,7 @@ pub async fn preview_media(
         ));
     }
 
-    let (detect_cfg, match_threshold) = {
+    let (detect_cfg, match_threshold, crowd_mode) = {
         let s = state.settings.read().await;
         (
             DetectConfig {
@@ -391,6 +391,7 @@ pub async fn preview_media(
                 min_face_size: s.min_face_size_px,
             },
             s.face_match_threshold,
+            s.crowd_recall_mode,
         )
     };
 
@@ -398,7 +399,7 @@ pub async fn preview_media(
     let bytes_clone = bytes.clone();
     let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
         let img = load_oriented_image(&bytes_clone)?;
-        ml.process_image_with_config(&img, Some(&detect_cfg))
+        ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)
     })
     .await
     .map_err(|e| AppError::Internal(e.into()))??;

@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -21,13 +21,22 @@ pub struct PersonsQuery {
     pub offset: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SocialLink {
+    pub platform: String,
+    pub url: String,
+    pub handle: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdatePersonBody {
     pub name: Option<String>,
     pub bio: Option<String>,
+    pub about: Option<String>,
     pub location: Option<String>,
     pub occupation: Option<String>,
     pub tags: Option<Vec<String>>,
+    pub social_links: Option<Vec<SocialLink>>,
 }
 
 /// GET /api/v1/persons?q=...&limit=...&offset=...
@@ -133,27 +142,32 @@ pub async fn create_person_manual(
         .await
         .map_err(|e| AppError::Internal(e.into()))??;
 
-        let face = faces
-            .into_iter()
-            .next()
-            .ok_or_else(|| AppError::BadRequest("No face detected in uploaded photo".to_string()))?;
+        if faces.is_empty() {
+            return Err(AppError::BadRequest("No face detected in uploaded photo".to_string()));
+        }
 
-        let face_id = Uuid::new_v4();
-        let qdrant_point_id = Uuid::new_v4();
         let media_id = Uuid::new_v4();
         let raw_key = state
             .storage
             .save_raw_media(user_id, media_id, "jpg", &bytes)
             .await?;
 
-        let (media, _) = state
+        let media = state
             .pg
-            .create_media_and_job(user_id, "image", "manual_profile.jpg", "image/jpeg", &raw_key)
+            .create_completed_media(
+                user_id,
+                "image",
+                "manual_profile.jpg",
+                "image/jpeg",
+                &raw_key,
+                faces.len() as i32,
+            )
             .await?;
 
+        let first_face_id = Uuid::new_v4();
         primary_face_path = state
             .storage
-            .save_face_crop(user_id, person_id, face_id, &face.crop_jpeg)
+            .save_face_crop(user_id, person_id, first_face_id, &faces[0].crop_jpeg)
             .await?;
 
         let person = state
@@ -170,27 +184,40 @@ pub async fn create_person_manual(
             )
             .await?;
 
-        state
-            .qdrant
-            .upsert_face(qdrant_point_id, user_id, person.id, media.id, face.embedding)
-            .await?;
+        for (idx, face) in faces.into_iter().enumerate() {
+            let face_id = if idx == 0 { first_face_id } else { Uuid::new_v4() };
+            let qdrant_point_id = Uuid::new_v4();
+            let crop_key = if idx == 0 {
+                primary_face_path.clone()
+            } else {
+                state
+                    .storage
+                    .save_face_crop(user_id, person_id, face_id, &face.crop_jpeg)
+                    .await?
+            };
 
-        state
-            .pg
-            .insert_face(
-                user_id,
-                person.id,
-                media.id,
-                qdrant_point_id,
-                &primary_face_path,
-                face.bbox,
-                face.confidence,
-                None,
-                None,
-                None,
-                face.quality_score,
-            )
-            .await?;
+            state
+                .qdrant
+                .upsert_face(qdrant_point_id, user_id, person.id, media.id, face.embedding)
+                .await?;
+
+            state
+                .pg
+                .insert_face(
+                    user_id,
+                    person.id,
+                    media.id,
+                    qdrant_point_id,
+                    &crop_key,
+                    face.bbox,
+                    face.confidence,
+                    None,
+                    None,
+                    None,
+                    face.quality_score,
+                )
+                .await?;
+        }
 
         let refreshed = state
             .pg
@@ -228,7 +255,7 @@ pub async fn get_person_detail(
     let user_id = resolve_user(&headers, &state.pg).await?;
     let person = state
         .pg
-        .get_person(person_id, user_id)
+        .get_resolved_person(person_id, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
 
@@ -236,19 +263,24 @@ pub async fn get_person_detail(
     let offset = page.offset.unwrap_or(0).max(0);
     let faces = state
         .pg
-        .list_faces_for_person(person_id, user_id, limit, offset)
+        .list_faces_for_person(person.id, user_id, limit, offset)
         .await?;
-    let links = state.pg.list_linked_persons(user_id, person_id).await?;
+    let links = state.pg.list_linked_persons(user_id, person.id).await?;
+    let files = state.pg.list_person_files(person.id, user_id).await?;
+    let investigations = state.pg.list_person_investigations(person.id, user_id).await?;
 
     Ok(Json(json!({
         "person": person,
         "faces": faces,
-        "links": links
+        "links": links,
+        "files": files,
+        "investigations": investigations
     })))
 }
 
 /// PATCH /api/v1/persons/:id
-/// Update name and/or human past details (bio, location, occupation, tags).
+/// Update name and/or human past details (bio, about, location, occupation, tags, social_links).
+/// Automatically extracts any URLs from details into social_links and archives IMDb/Wikipedia/Wikimedia pages.
 pub async fn update_person(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -256,6 +288,36 @@ pub async fn update_person(
     Json(body): Json<UpdatePersonBody>,
 ) -> AppResult<Json<Value>> {
     let user_id = resolve_user(&headers, &state.pg).await?;
+    let existing = state
+        .pg
+        .get_person(person_id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
+
+    let prev_links: Vec<SocialLink> = serde_json::from_str(&existing.social_links).unwrap_or_default();
+    let prev_wiki_urls: std::collections::HashSet<String> = prev_links
+        .iter()
+        .map(|s| s.url.trim().trim_end_matches('/').to_lowercase())
+        .filter(|u| u.contains(".wikipedia.org/"))
+        .collect();
+
+    let base_links: Vec<SocialLink> = match body.social_links.clone() {
+        Some(list) => list,
+        None => prev_links,
+    };
+
+    let merged_links = crate::api::web_archive::merge_extracted_urls(
+        base_links,
+        &[
+            body.about.as_deref(),
+            body.bio.as_deref(),
+            body.location.as_deref(),
+            body.occupation.as_deref(),
+        ],
+    );
+
+    let social_links_json = serde_json::to_string(&merged_links)
+        .map_err(|e| AppError::BadRequest(format!("Invalid social_links: {e}")))?;
 
     let updated = state
         .pg
@@ -264,14 +326,330 @@ pub async fn update_person(
             user_id,
             body.name.as_deref().map(str::trim),
             body.bio.as_deref().map(str::trim),
+            body.about.as_deref().map(str::trim),
             body.location.as_deref().map(str::trim),
             body.occupation.as_deref().map(str::trim),
             body.tags.as_deref(),
+            Some(&social_links_json),
         )
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
 
-    Ok(Json(json!({ "person": updated })))
+    // Auto-sync any newly added Wikipedia URL without prompting the user
+    for link in &merged_links {
+        let norm = link.url.trim().trim_end_matches('/').to_lowercase();
+        if norm.contains(".wikipedia.org/") && !prev_wiki_urls.contains(&norm) {
+            if let Err(e) = crate::api::web_archive::import_wikipedia_into_person(
+                &state,
+                user_id,
+                person_id,
+                &link.url,
+                true,
+            )
+            .await
+            {
+                tracing::warn!("Auto Wikipedia sync failed for {}: {}", link.url, e);
+            }
+        }
+    }
+
+    let refreshed = state
+        .pg
+        .get_person(person_id, user_id)
+        .await?
+        .unwrap_or(updated);
+
+    Ok(Json(json!({ "person": refreshed })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportWikipediaBody {
+    pub url: String,
+    pub force: Option<bool>,
+}
+
+/// POST /api/v1/persons/:id/import-wikipedia
+/// Fetches structured profile details & photos via official MediaWiki API + REST summary,
+/// performs person-article detection, refines HTML, and saves details + faces to the profile.
+pub async fn import_wikipedia_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+    Json(body): Json<ImportWikipediaBody>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let report = crate::api::web_archive::import_wikipedia_into_person(
+        &state,
+        user_id,
+        person_id,
+        body.url.trim(),
+        body.force.unwrap_or(false),
+    )
+    .await?;
+
+    let refreshed = state.pg.get_person(person_id, user_id).await?;
+
+    Ok(Json(json!({
+        "report": report,
+        "person": refreshed
+    })))
+}
+
+/// POST /api/v1/persons/:id/faces
+/// Upload one or more photos for a specific person; scans each photo with SCRFD + ArcFace
+/// and saves detected face crops & 512-D embeddings directly into this person's Appearances.
+pub async fn add_person_face_photos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+    mut multipart: Multipart,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    state
+        .pg
+        .get_person(person_id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
+
+    let mut uploaded_files: Vec<(String, String, Vec<u8>)> = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Multipart error: {e}")))?
+    {
+        if matches!(field.name(), Some("file") | Some("files")) {
+            let filename = field
+                .file_name()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "person_photo.jpg".to_string());
+            let mime_type = field
+                .content_type()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "image/jpeg".to_string());
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Failed reading file: {e}")))?;
+            if !bytes.is_empty() {
+                uploaded_files.push((filename, mime_type, bytes.to_vec()));
+            }
+        }
+    }
+
+    if uploaded_files.is_empty() {
+        return Err(AppError::BadRequest("No photo file provided".to_string()));
+    }
+
+    let mut faces_added = 0usize;
+    let mut created_faces = Vec::new();
+
+    for (filename, mime_type, bytes) in uploaded_files {
+        let ml = Arc::clone(&state.ml);
+        let raw_bytes = bytes.clone();
+        let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
+            let img = load_oriented_image(&raw_bytes)?;
+            let mut found = ml.process_image(&img)?;
+            if found.is_empty() {
+                let relaxed = crate::ml::detector::DetectConfig {
+                    conf_threshold: 0.25,
+                    nms_threshold: 0.45,
+                    min_face_size: 10,
+                };
+                found = ml.process_image_with_config(&img, Some(&relaxed))?;
+            }
+            Ok(found)
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.into()))??;
+
+        if faces.is_empty() {
+            continue;
+        }
+
+        let ext = std::path::Path::new(&filename)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("jpg");
+
+        let media_id = Uuid::new_v4();
+        let raw_key = state
+            .storage
+            .save_raw_media(user_id, media_id, ext, &bytes)
+            .await?;
+
+        let media = state
+            .pg
+            .create_completed_media(
+                user_id,
+                "image",
+                &filename,
+                &mime_type,
+                &raw_key,
+                faces.len() as i32,
+            )
+            .await?;
+
+        for face in faces {
+            let face_id = Uuid::new_v4();
+            let qdrant_point_id = Uuid::new_v4();
+            let crop_key = state
+                .storage
+                .save_face_crop(user_id, person_id, face_id, &face.crop_jpeg)
+                .await?;
+
+            state
+                .qdrant
+                .upsert_face(qdrant_point_id, user_id, person_id, media.id, face.embedding)
+                .await?;
+
+            let rec = state
+                .pg
+                .insert_face(
+                    user_id,
+                    person_id,
+                    media.id,
+                    qdrant_point_id,
+                    &crop_key,
+                    face.bbox,
+                    face.confidence,
+                    None,
+                    None,
+                    None,
+                    face.quality_score,
+                )
+                .await?;
+
+            created_faces.push(rec);
+            faces_added += 1;
+        }
+    }
+
+    if faces_added == 0 {
+        return Err(AppError::BadRequest(
+            "No faces were detected in the uploaded photo(s)".to_string(),
+        ));
+    }
+
+    let refreshed = state.pg.get_person(person_id, user_id).await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "faces_added": faces_added,
+            "faces": created_faces,
+            "person": refreshed
+        })),
+    ))
+}
+
+/// POST /api/v1/persons/:id/files
+/// Upload a related file/document/attachment to a person profile.
+pub async fn upload_person_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+    mut multipart: Multipart,
+) -> AppResult<(StatusCode, Json<Value>)> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    state
+        .pg
+        .get_person(person_id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
+
+    let mut description: Option<String> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut filename = String::from("attachment.bin");
+    let mut mime_type = String::from("application/octet-stream");
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Multipart error: {e}")))?
+    {
+        match field.name() {
+            Some("description") => {
+                let text = field.text().await.unwrap_or_default();
+                if !text.trim().is_empty() {
+                    description = Some(text.trim().to_string());
+                }
+            }
+            Some("file") => {
+                if let Some(name) = field.file_name() {
+                    if !name.trim().is_empty() {
+                        filename = name.trim().to_string();
+                    }
+                }
+                if let Some(ct) = field.content_type() {
+                    if !ct.trim().is_empty() {
+                        mime_type = ct.trim().to_string();
+                    }
+                }
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Failed reading file: {e}")))?;
+                if !bytes.is_empty() {
+                    file_bytes = Some(bytes.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = file_bytes
+        .ok_or_else(|| AppError::BadRequest("Missing non-empty 'file' field".to_string()))?;
+
+    let ext = std::path::Path::new(&filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("bin")
+        .to_lowercase();
+
+    let file_id = Uuid::new_v4();
+    let storage_path = state
+        .storage
+        .save_person_file(user_id, person_id, file_id, &ext, &bytes)
+        .await?;
+
+    let record = state
+        .pg
+        .insert_person_file(
+            file_id,
+            user_id,
+            person_id,
+            &filename,
+            &mime_type,
+            bytes.len() as i64,
+            &storage_path,
+            description.as_deref(),
+        )
+        .await?;
+
+    Ok((StatusCode::CREATED, Json(json!({ "file": record }))))
+}
+
+/// DELETE /api/v1/persons/:id/files/:file_id
+pub async fn delete_person_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((person_id, file_id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+
+    let storage_path = state
+        .pg
+        .delete_person_file(file_id, person_id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("File {file_id} not found")))?;
+
+    let _ = state.storage.delete_file(&storage_path).await;
+
+    Ok(Json(json!({ "deleted_file_id": file_id })))
 }
 
 /// DELETE /api/v1/persons/:id
@@ -443,20 +821,19 @@ pub async fn suggest_duplicates(
     body: Option<Json<SuggestDuplicatesBody>>,
 ) -> AppResult<Json<Value>> {
     let user_id = resolve_user(&headers, &state.pg).await?;
-    let match_thresh = state.settings.read().await.face_match_threshold;
 
     let min_sim = body
         .as_ref()
         .and_then(|b| b.min_similarity)
-        .unwrap_or(0.35)
-        .clamp(0.20, 0.90);
+        .unwrap_or(0.65)
+        .clamp(0.20, 0.98);
     let max_sim = body
         .as_ref()
         .and_then(|b| b.max_similarity)
-        .unwrap_or(match_thresh.max(0.45))
-        .clamp(min_sim, 0.99);
+        .unwrap_or(0.99)
+        .clamp(min_sim, 1.0);
 
-    let samples = state.pg.list_person_sample_points(user_id, 200).await?;
+    let samples = state.pg.list_person_sample_points(user_id, 500).await?;
     if samples.len() < 2 {
         return Ok(Json(json!({ "suggestions": [] })));
     }
@@ -535,4 +912,180 @@ pub async fn set_primary_avatar(
         .ok_or_else(|| AppError::NotFound("Person or face not found".to_string()))?;
 
     Ok(Json(json!({ "person": updated })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetWatchlistBody {
+    pub is_watchlist: bool,
+    pub watchlist_reason: Option<String>,
+}
+
+/// PATCH /api/v1/persons/:id/watchlist
+/// Toggle watchlist / priority alert status for a person profile.
+pub async fn set_watchlist(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+    Json(body): Json<SetWatchlistBody>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let reason = body
+        .watchlist_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let updated = state
+        .pg
+        .set_person_watchlist(person_id, user_id, body.is_watchlist, reason)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
+
+    Ok(Json(json!({ "person": updated })))
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct CoAppearanceRow {
+    person_a_id: Uuid,
+    person_b_id: Uuid,
+    shared_media_count: i64,
+    sample_filenames: Vec<String>,
+    already_linked: bool,
+}
+
+async fn query_co_appearances(
+    state: &AppState,
+    user_id: Uuid,
+    filter_person_id: Option<Uuid>,
+    limit: i64,
+) -> AppResult<Vec<Value>> {
+    let rows = sqlx::query_as::<_, CoAppearanceRow>(
+        r#"
+        WITH resolved_faces AS (
+            SELECT DISTINCT
+                f.media_id,
+                m.original_filename,
+                COALESCE(p.linked_to_person_id, p.id) AS main_person_id
+            FROM faces f
+            JOIN persons p ON p.id = f.person_id AND p.user_id = f.user_id
+            JOIN media_files m ON m.id = f.media_id AND m.user_id = f.user_id
+            WHERE f.user_id = $1
+        ),
+        pairs AS (
+            SELECT
+                a.main_person_id AS person_a_id,
+                b.main_person_id AS person_b_id,
+                COUNT(DISTINCT a.media_id)::BIGINT AS shared_media_count,
+                (ARRAY_AGG(DISTINCT a.original_filename))[1:5] AS sample_filenames
+            FROM resolved_faces a
+            JOIN resolved_faces b
+              ON a.media_id = b.media_id
+             AND a.main_person_id < b.main_person_id
+            WHERE ($2::UUID IS NULL OR a.main_person_id = $2 OR b.main_person_id = $2)
+            GROUP BY a.main_person_id, b.main_person_id
+        )
+        SELECT
+            pr.person_a_id,
+            pr.person_b_id,
+            pr.shared_media_count,
+            COALESCE(pr.sample_filenames, '{}') AS sample_filenames,
+            EXISTS (
+                SELECT 1 FROM person_links pl
+                WHERE pl.user_id = $1
+                  AND pl.person_id = pr.person_a_id
+                  AND pl.linked_person_id = pr.person_b_id
+            ) AS already_linked
+        FROM pairs pr
+        ORDER BY pr.shared_media_count DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(user_id)
+    .bind(filter_person_id)
+    .bind(limit)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(pa) = state.pg.get_resolved_person(r.person_a_id, user_id).await? else {
+            continue;
+        };
+        let Some(pb) = state.pg.get_resolved_person(r.person_b_id, user_id).await? else {
+            continue;
+        };
+        out.push(json!({
+            "person_a": pa,
+            "person_b": pb,
+            "shared_media_count": r.shared_media_count,
+            "sample_filenames": r.sample_filenames,
+            "already_linked": r.already_linked
+        }));
+    }
+    Ok(out)
+}
+
+/// GET /api/v1/persons/co-appearances
+pub async fn discover_co_appearances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let pairs = query_co_appearances(&state, user_id, None, 100).await?;
+    Ok(Json(json!({ "pairs": pairs })))
+}
+
+/// GET /api/v1/persons/:id/co-appearances
+pub async fn get_person_co_appearances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let pairs = query_co_appearances(&state, user_id, Some(person_id), 50).await?;
+    Ok(Json(json!({ "pairs": pairs })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AutoLinkCoAppearancesBody {
+    pub min_shared_media: Option<i64>,
+}
+
+/// POST /api/v1/persons/co-appearances/auto-link
+pub async fn auto_link_co_appearances(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<AutoLinkCoAppearancesBody>>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let min_shared = body
+        .and_then(|b| b.min_shared_media)
+        .unwrap_or(1)
+        .max(1);
+
+    let pairs = query_co_appearances(&state, user_id, None, 200).await?;
+    let mut linked_count = 0usize;
+
+    for item in pairs {
+        let shared = item["shared_media_count"].as_i64().unwrap_or(0);
+        let already = item["already_linked"].as_bool().unwrap_or(false);
+        if shared < min_shared || already {
+            continue;
+        }
+        let Some(id_a) = item["person_a"]["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+            continue;
+        };
+        let Some(id_b) = item["person_b"]["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+            continue;
+        };
+        if state
+            .pg
+            .link_persons(user_id, id_a, id_b, "Co-Appears With")
+            .await?
+        {
+            linked_count += 1;
+        }
+    }
+
+    Ok(Json(json!({ "linked_pairs_count": linked_count })))
 }

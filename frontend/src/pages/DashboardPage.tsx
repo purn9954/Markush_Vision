@@ -7,25 +7,34 @@ export function DashboardPage({ userId }: { userId: string }) {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [recentPersons, setRecentPersons] = useState<PersonRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [facesPerSec, setFacesPerSec] = useState<number>(0);
   const prevSampleRef = useRef<{ faces: number; ts: number } | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
+  const fetchDashboard = (cancelledRef?: { current: boolean }) => {
     setLoading(true);
+    setLoadError(null);
     Promise.all([getDashboardStats(userId), listPersons(userId, undefined, 6, 0)])
       .then(([s, p]) => {
-        if (!cancelled) {
-          setStats(s);
-          setRecentPersons(p);
-          prevSampleRef.current = { faces: s.total_faces, ts: Date.now() };
-        }
+        if (cancelledRef?.current) return;
+        setStats(s);
+        setRecentPersons(p);
+        prevSampleRef.current = { faces: s.total_faces, ts: Date.now() };
+      })
+      .catch((err) => {
+        if (cancelledRef?.current) return;
+        setLoadError(err instanceof Error ? err.message : "Unable to reach backend API");
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelledRef?.current) setLoading(false);
       });
+  };
+
+  useEffect(() => {
+    const cancelledRef = { current: false };
+    fetchDashboard(cancelledRef);
     return () => {
-      cancelled = true;
+      cancelledRef.current = true;
     };
   }, [userId]);
 
@@ -38,7 +47,10 @@ export function DashboardPage({ userId }: { userId: string }) {
       return;
     }
 
+    let inFlight = false;
     const timer = setInterval(async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
       try {
         const [s, p] = await Promise.all([
           getDashboardStats(userId),
@@ -57,8 +69,10 @@ export function DashboardPage({ userId }: { userId: string }) {
         setRecentPersons(p);
       } catch {
         // ignore transient poll errors
+      } finally {
+        inFlight = false;
       }
-    }, 2000);
+    }, 2500);
 
     return () => clearInterval(timer);
   }, [isWorkerActive, userId]);
@@ -71,6 +85,18 @@ export function DashboardPage({ userId }: { userId: string }) {
   return (
     <div>
       <h2 style={{ marginTop: 0 }}>Dashboard</h2>
+
+      {loadError && (
+        <div
+          className="error-banner"
+          style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}
+        >
+          <span>Backend connection error: {loadError}</span>
+          <button type="button" className="btn btn-secondary" onClick={() => fetchDashboard()}>
+            Retry
+          </button>
+        </div>
+      )}
 
       {isWorkerActive && stats && (
         <div className="card panel-accent">

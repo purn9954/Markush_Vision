@@ -5,6 +5,8 @@ import { EmptyState } from "../components/EmptyState";
 import { FaceDetectionOverlay } from "../components/FaceDetectionOverlay";
 import { FaceScanLoader } from "../components/FaceScanLoader";
 import { LiveCameraPanel } from "../components/LiveCameraPanel";
+import { SavedMatchItem, usePageState } from "../components/PageStateContext";
+import { VideoFaceOverlayPlayer } from "../components/VideoFaceOverlayPlayer";
 import { useUi } from "../components/ToastContext";
 import { imageUrlToCompactDataUrl, saveMatchHistoryItem } from "../utils/historyStore";
 
@@ -13,6 +15,8 @@ interface MatchItemResult {
   filename: string;
   mediaType: "image" | "video";
   framesAnalyzed?: number;
+  frameWidth?: number | null;
+  frameHeight?: number | null;
   previewUrl: string;
   faces: SearchFaceResult[];
   error?: string;
@@ -141,16 +145,36 @@ function SimilarityRing({ score }: { score: number }) {
 
 export function MatchPage({ userId }: { userId: string }) {
   const { notify, setGlobalLoading } = useUi();
+  const { matchState, setMatchState } = usePageState();
   const [dragActive, setDragActive] = useState(false);
   const [sourceTab, setSourceTab] = useState<"files" | "camera">("files");
   const [matching, setMatching] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number }>({ done: 0, total: 0 });
   const [activePreview, setActivePreview] = useState<string | null>(null);
-  const [items, setItems] = useState<MatchItemResult[]>([]);
-  const [selectedFaceByItem, setSelectedFaceByItem] = useState<Record<string, number | null>>({});
-  const [filter, setFilter] = useState<ResultFilter>("all");
-  const [sortBy, setSortBy] = useState<SortMode>("order");
-  const [viewMode, setViewMode] = useState<ViewMode>("split");
+  const items = matchState.items as MatchItemResult[];
+  const setItems = (
+    next: MatchItemResult[] | ((prev: MatchItemResult[]) => MatchItemResult[])
+  ) =>
+    setMatchState((prev) => ({
+      ...prev,
+      items: typeof next === "function" ? (next(prev.items as MatchItemResult[]) as SavedMatchItem[]) : (next as SavedMatchItem[]),
+    }));
+  const selectedFaceByItem = matchState.selectedFaceByItem;
+  const setSelectedFaceByItem = (
+    next:
+      | Record<string, number | null>
+      | ((prev: Record<string, number | null>) => Record<string, number | null>)
+  ) =>
+    setMatchState((prev) => ({
+      ...prev,
+      selectedFaceByItem: typeof next === "function" ? next(prev.selectedFaceByItem) : next,
+    }));
+  const filter = matchState.resultFilter;
+  const setFilter = (next: ResultFilter) => setMatchState((prev) => ({ ...prev, resultFilter: next }));
+  const sortBy = matchState.sortMode;
+  const setSortBy = (next: SortMode) => setMatchState((prev) => ({ ...prev, sortMode: next }));
+  const viewMode = matchState.viewMode;
+  const setViewMode = (next: ViewMode) => setMatchState((prev) => ({ ...prev, viewMode: next }));
   const [editingPerson, setEditingPerson] = useState<PersonRecord | null>(null);
   const [editForm, setEditForm] = useState({ name: "", location: "", occupation: "", tags: "", bio: "" });
   const [savingEdit, setSavingEdit] = useState(false);
@@ -198,6 +222,8 @@ export function MatchPage({ userId }: { userId: string }) {
             filename: file.name,
             mediaType: res.media_type ?? (video ? "video" : "image"),
             framesAnalyzed: res.frames_analyzed,
+            frameWidth: res.frame_width ?? null,
+            frameHeight: res.frame_height ?? null,
             previewUrl,
             faces: res.faces,
           };
@@ -850,30 +876,31 @@ export function MatchPage({ userId }: { userId: string }) {
               </div>
 
               {/* 2-Column Split: Left = Proper Photo/Video View | Right = Face & Person Details */}
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "minmax(320px, 1.15fr) minmax(320px, 1fr)",
-                  gap: 18,
-                  alignItems: "start",
-                }}
-              >
+              <div className="split-2col">
                 {/* LEFT SIDE: Clean Photo/Video + Detected Faces Strip */}
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   {item.mediaType === "video" ? (
-                    <video
-                      ref={(el) => {
+                    <VideoFaceOverlayPlayer
+                      src={item.previewUrl}
+                      frameWidth={item.frameWidth}
+                      frameHeight={item.frameHeight}
+                      externalVideoRef={(el) => {
                         videoRefs.current[item.id] = el;
                       }}
-                      src={item.previewUrl}
-                      controls
-                      style={{
-                        width: "100%",
-                        maxHeight: 440,
-                        borderRadius: 4,
-                        border: "1px solid var(--border)",
-                        background: "#000",
-                      }}
+                      tracks={item.faces.map((f, fIdx) => ({
+                        id: `${item.id}-${fIdx}`,
+                        label: f.matches[0]?.person.name ?? `FACE-${String(fIdx + 1).padStart(3, "0")}`,
+                        matched: f.matches.length > 0,
+                        isWatchlist: Boolean(f.matches[0]?.person.is_watchlist),
+                        similarity: f.matches[0]?.similarity ?? null,
+                        bestTimestampMs: f.frame_timestamp_ms,
+                        bestBbox: f.bbox,
+                        observations: f.observations,
+                      }))}
+                      selectedIndex={activeFaceObj?.idx ?? null}
+                      onSelectTrack={(next) =>
+                        setSelectedFaceByItem((prev) => ({ ...prev, [item.id]: next }))
+                      }
                     />
                   ) : (
                     <FaceDetectionOverlay
@@ -1052,6 +1079,23 @@ export function MatchPage({ userId }: { userId: string }) {
                                 </h3>
                                 <SimilarityRing score={topMatch.similarity} />
                               </div>
+                              {topMatch.person.is_watchlist && (
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    padding: "4px 8px",
+                                    borderRadius: 4,
+                                    border: "1px solid rgba(255, 82, 99, 0.55)",
+                                    background: "rgba(255, 82, 99, 0.14)",
+                                    color: "#FF5263",
+                                    fontFamily: "'JetBrains Mono', monospace",
+                                    fontSize: "0.74rem",
+                                    fontWeight: 700,
+                                  }}
+                                >
+                                  WATCHLIST ALERT{topMatch.person.watchlist_reason ? ` — ${topMatch.person.watchlist_reason}` : ""}
+                                </div>
+                              )}
                               <div className="mono" style={{ fontSize: "0.75rem", color: "var(--ok)", marginTop: 2 }}>
                                 Similarity: {(topMatch.similarity * 100).toFixed(1)}% · {topMatch.person.face_count} face(s)
                               </div>

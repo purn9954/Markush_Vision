@@ -1,4 +1,4 @@
-import { DragEvent, FormEvent, useCallback, useEffect, useState } from "react";
+import { DragEvent, FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   MediaRecord,
@@ -79,38 +79,54 @@ export function AddFacePage({ userId }: { userId: string }) {
 
   useEffect(() => {
     if (!hasActiveBulk) return;
+    let inFlight = false;
     const timer = setInterval(() => {
-      void refreshSummary();
-    }, 2000);
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      void refreshSummary().finally(() => {
+        inFlight = false;
+      });
+    }, 2500);
     return () => clearInterval(timer);
   }, [hasActiveBulk, refreshSummary]);
 
+  const jobsRef = useRef(jobs);
+  jobsRef.current = jobs;
+
   useEffect(() => {
     if (!hasActiveJobs) return;
+    let inFlight = false;
     const timer = setInterval(async () => {
-      const updated = await Promise.all(
-        jobs.map(async (j) => {
-          if (j.status === "pending" || j.status === "processing") {
-            try {
-              const next = await getMediaStatus(userId, j.id);
-              if (next.status === "completed") {
-                notify(`"${next.original_filename}" complete (${next.faces_detected} face(s))`, "ok");
-              } else if (next.status === "failed") {
-                notify(`"${next.original_filename}" failed`, "err");
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        const current = jobsRef.current;
+        const updated = await Promise.all(
+          current.map(async (j) => {
+            if (j.status === "pending" || j.status === "processing") {
+              try {
+                const next = await getMediaStatus(userId, j.id);
+                if (next.status === "completed") {
+                  notify(`"${next.original_filename}" complete (${next.faces_detected} face(s))`, "ok");
+                } else if (next.status === "failed") {
+                  notify(`"${next.original_filename}" failed`, "err");
+                }
+                return next;
+              } catch {
+                return j;
               }
-              return next;
-            } catch {
-              return j;
             }
-          }
-          return j;
-        })
-      );
-      setJobs(updated);
-    }, 1500);
+            return j;
+          })
+        );
+        setJobs(updated);
+      } finally {
+        inFlight = false;
+      }
+    }, 2000);
 
     return () => clearInterval(timer);
-  }, [hasActiveJobs, jobs, userId, notify]);
+  }, [hasActiveJobs, userId, notify]);
 
   async function handleFolderImport(e: FormEvent) {
     e.preventDefault();
@@ -549,15 +565,7 @@ export function AddFacePage({ userId }: { userId: string }) {
                 </div>
 
                 {/* Side-by-Side: Left = Clean Photo + Face Strip | Right = Write Person Details */}
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "minmax(320px, 1.15fr) minmax(300px, 1fr)",
-                    gap: 18,
-                    alignItems: "start",
-                    marginBottom: 14,
-                  }}
-                >
+                <div className="split-2col" style={{ marginBottom: 14 }}>
                   {/* Left: Clean Photo Viewport & Selectable Face Strip */}
                   <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                     <FaceDetectionOverlay

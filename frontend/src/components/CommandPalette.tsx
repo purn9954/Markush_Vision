@@ -24,7 +24,10 @@ const NAV_ENTRIES: PaletteEntry[] = [
   { id: "nav-persons", group: "Navigation", label: "Person Profiles", meta: "/persons", to: "/persons" },
   { id: "nav-new", group: "Navigation", label: "Create Person Dossier", meta: "/persons/new", to: "/persons/new" },
   { id: "nav-media", group: "Navigation", label: "Media Archive", meta: "/media", to: "/media" },
+  { id: "nav-compare", group: "Navigation", label: "1:1 Face Verification", meta: "/compare", to: "/compare" },
+  { id: "nav-investigations", group: "Navigation", label: "Investigations", meta: "/investigations", to: "/investigations" },
   { id: "nav-history", group: "Navigation", label: "Investigation History", meta: "/history", to: "/history" },
+  { id: "nav-jobs", group: "Navigation", label: "Background Jobs & Sync Manager", meta: "/jobs", to: "/jobs" },
   { id: "nav-settings", group: "Navigation", label: "Settings & Reset", meta: "/settings", to: "/settings" },
   { id: "nav-about", group: "Navigation", label: "System Information", meta: "/about", to: "/about" },
 ];

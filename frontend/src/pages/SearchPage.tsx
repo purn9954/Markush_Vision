@@ -2,14 +2,18 @@ import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { PersonRecord, listPersons, storageUrl } from "../api";
 import { SkeletonGrid } from "../components/SkeletonGrid";
+import { usePageState } from "../components/PageStateContext";
 import { useUi } from "../components/ToastContext";
 import { SearchHistoryItem, loadSearchHistory, recordSearchHistory } from "../utils/historyStore";
 
 export function SearchPage({ userId }: { userId: string }) {
   const { setGlobalLoading } = useUi();
+  const { searchState, setSearchState } = usePageState();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [query, setQuery] = useState(() => searchParams.get("q") ?? "");
-  const [results, setResults] = useState<PersonRecord[]>([]);
+  const [query, setQuery] = useState(() => searchParams.get("q") ?? searchState.query);
+  const results = searchState.results;
+  const setResults = (next: PersonRecord[]) =>
+    setSearchState((prev) => ({ ...prev, query, results: next }));
   const [recentSearches, setRecentSearches] = useState<SearchHistoryItem[]>(() =>
     loadSearchHistory(userId)
   );

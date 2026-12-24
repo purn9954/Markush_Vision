@@ -306,6 +306,21 @@ export function SettingsPage({ userId }: { userId: string }) {
             </div>
 
             <div>
+              <label className="field-label">CCTV Alert Match Threshold (0.20 – 0.95)</label>
+              <input
+                className="input"
+                type="number"
+                step="0.01"
+                min="0.2"
+                max="0.95"
+                value={settings.cctv_match_threshold ?? 0.60}
+                onChange={(e) =>
+                  setSettings({ ...settings, cctv_match_threshold: parseFloat(e.target.value) || 0.60 })
+                }
+              />
+            </div>
+
+            <div>
               <label className="field-label">Face Detection Confidence (0.10 – 0.99)</label>
               <input
                 className="input"

@@ -180,7 +180,7 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
       {usage && (
         <div className="card" style={{ marginTop: 18 }}>
           <h3 style={{ marginTop: 0 }}>Storage Disk Usage Breakdown</h3>
-          <div className="mono" style={{ fontSize: "0.8rem", color: "#00C8FF", marginBottom: 10 }}>
+          <div className="mono" style={{ fontSize: "0.8rem", color: "var(--link)", marginBottom: 10 }}>
             TOTAL: {usage.total_files.toLocaleString()} FILES · {(usage.total_bytes / (1024 * 1024)).toFixed(2)} MB
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -198,8 +198,8 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
                   }}
                 >
                   <div style={{ flex: "1 1 200px", minWidth: 0 }}>{cat.label}</div>
-                  <div style={{ flex: "2 1 140px", minWidth: 100, height: 10, background: "#080B0F", border: "1px solid #263443", borderRadius: 3, overflow: "hidden" }}>
-                    <div style={{ width: `${pct}%`, height: "100%", background: "#00C8FF" }} />
+                  <div style={{ flex: "2 1 140px", minWidth: 100, height: 10, background: "var(--surface-alt)", border: "1px solid var(--border-strong)", borderRadius: 3, overflow: "hidden" }}>
+                    <div style={{ width: `${pct}%`, height: "100%", background: "var(--link)" }} />
                   </div>
                   <div className="mono" style={{ flex: "0 0 auto", textAlign: "right", color: "var(--muted)" }}>
                     {cat.files} files · {(cat.bytes / (1024 * 1024)).toFixed(2)} MB

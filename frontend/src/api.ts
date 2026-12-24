@@ -253,6 +253,7 @@ export interface RuntimeSettings {
   max_upload_size_mb: number;
   crowd_recall_mode?: boolean;
   min_index_quality?: number;
+  cctv_match_threshold?: number;
 }
 
 export interface MediaSummary {

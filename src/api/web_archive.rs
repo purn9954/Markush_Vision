@@ -954,7 +954,7 @@ pub async fn import_wikipedia_into_person(
     };
     let merged_bio_owned = match existing.bio.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(prev) => {
-            if prev.contains("=== STRUCTURED PROFILE FACTS ===") || prev.contains("[INDIA_MASTER]") || prev.contains("[CJP_99]") {
+            if prev.contains("=== STRUCTURED PROFILE FACTS ===") {
                 prev.to_string()
             } else {
                 format!("{prev}\n\n{structured_bio}")

@@ -77,8 +77,6 @@ D. Python OSINT Toolkit — python_osint/
 
 E. Scripts — scripts/
   - scripts/evaluate_fmr_fnmr.py   : Parallel FMR/FNMR evaluator calling POST /api/v1/search/compare
-  - scripts/refine_cjp_dataset.py  : Cleans placeholders & links CJP rows to Master_Person_UID (*.cleaned.csv)
-  - scripts/import_cjp_dataset.py  : Imports cleaned CSVs with AdaFace dedup into ANTI-INDIA, CJP, ANTI-HINDU investigations
   - scripts/process_datasets.py    : Dataset preprocessing helper
   - scripts/extract_data.sh        : Dataset archive extraction helper
 
@@ -222,15 +220,12 @@ PIPELINE 11: AUTHENTICATION & ADMIN FACE LOGIN (src/api/auth.rs)
    - POST /api/v1/auth/login-face verifies live multi-frame face capture against enrolled admin embeddings (`ADMIN_FACE_MATCH_THRESHOLD = 0.60`).
 
 --------------------------------------------------------------------------------
-PIPELINE 12: DATASET REFINEMENT, IMPORT & BENCHMARKING (scripts/)
+PIPELINE 12: DATASET BENCHMARKING & PREPROCESSING (scripts/)
 --------------------------------------------------------------------------------
-1. Refine Dataset (scripts/refine_cjp_dataset.py):
-   - Cleans placeholder strings (`None`, `None Reported`, etc.), deduplicates URLs, strips honorifics, links 99/99 CJP rows to Master_Person_UID -> *.cleaned.csv.
-2. Import Dataset (scripts/import_cjp_dataset.py):
-   - Preflight check (verifies API + `stale_count == 0`).
-   - Keys Master/CJP rows by Person_UID / Master_Person_UID, deduplicates by name + AdaFace `/api/v1/search/face`, uploads distinct face images, preserves all CSV columns in `bio` + `custom_fields`, and links to `ANTI - INDIA`, `CJP`, and `ANTI - HINDU`.
-3. Evaluate FMR/FNMR (scripts/evaluate_fmr_fnmr.py):
+1. Evaluate FMR/FNMR (scripts/evaluate_fmr_fnmr.py):
    - Sends labeled pairs to POST /api/v1/search/compare with ThreadPoolExecutor, sweeps thresholds 0.35..0.65, outputs genuine/impostor means, FMR, FNMR, and statistical sufficiency flags.
+2. Dataset Helpers (scripts/process_datasets.py, scripts/extract_data.sh):
+   - Archive extraction and dataset preprocessing utilities.
 
 
 ================================================================================
@@ -259,6 +254,5 @@ PIPELINE 12: DATASET REFINEMENT, IMPORT & BENCHMARKING (scripts/)
 - Active Models: `det_10g.onnx` (SCRFD), `adaface.onnx` (BGR), `gfpgan.onnx` (blur-gated), `yolov8n.onnx` (parallel).
 - Active Thresholds: `FACE_MATCH_THRESHOLD=0.36`, `quality_gate_blur=45.0`, `quality_gate_size=12`.
 - PostgreSQL `faces`: `40,454` rows, 100% `model_version = 'adaface'` (`stale_count = 0`).
-- Investigations: `ANTI - INDIA` (`944` subjects), `ANTI - HINDU` (`940` subjects), `CJP` (`95` subjects).
 ================================================================================
 

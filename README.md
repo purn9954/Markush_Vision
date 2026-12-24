@@ -24,7 +24,7 @@
 - **OSINT Web Intelligence Suite (`python_osint/`):**
   - 19 OSINT tools, username/name `permutator.py` (case, spacing, separator combinations), multi-engine consensus, EXIF extraction, reverse-image verification, and SSRF-safe URL validation.
 - **Investigation Case Workspaces & Datasets:**
-  - Group unmatched faces into Unknown Subject Clusters, manage case notes/documents/diagrams, export Case PDFs, and bulk-ingest curated CSV datasets (`scripts/refine_cjp_dataset.py`, `scripts/import_cjp_dataset.py`) with AdaFace deduplication.
+  - Group unmatched faces into Unknown Subject Clusters, manage case notes/documents/diagrams, export Case PDFs, and bulk-ingest curated datasets with AdaFace deduplication.
 - **Admin Security & Multi-Frame Face Login:**
   - Session-cookie password auth + multi-frame (`>= 2`) live face verification with inter-frame motion liveness check (`>= 0.60` AdaFace threshold).
 - **Live Settings, Rescan & Full Reset:**
@@ -120,7 +120,7 @@ face/
 ├── migrations/                       # SQL schemas (001..017, auto-applied)
 ├── models/                           # det_10g.onnx, adaface.onnx, gfpgan.onnx, yolov8n.onnx
 ├── python_osint/                     # OSINT connectors, permutator, EXIF, reverse-image, tests
-├── scripts/                          # FMR/FNMR evaluator, CJP dataset refiner & importer
+├── scripts/                          # FMR/FNMR evaluator & dataset preprocessing helpers
 ├── src/
 │   ├── api/                          # Axum REST & WS endpoints (auth, media, persons, search, cctv, osint, admin)
 │   ├── cctv/                         # RTSP FFmpeg stream manager & watchlist alerts

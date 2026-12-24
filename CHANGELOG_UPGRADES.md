@@ -24,9 +24,9 @@
 - **Safe Wiki Sync (`src/api/web_archive.rs`):**
   - Fixed background `wiki_sync` so existing non-empty `name`, `bio`, `about`, `location`, and `occupation` fields are never overwritten by Wikipedia titles.
 
-## 3. Dataset Refinement & Investigation Ingestion (`scripts/`)
-- `scripts/refine_cjp_dataset.py`: Cleans placeholder strings, deduplicates URLs, strips honorifics, and links `99/99` CJP rows to `Master_Person_UID`.
-- `scripts/import_cjp_dataset.py`: Idempotent importer with preflight checks, AdaFace face-match deduplication, full CSV column preservation (`bio` + `custom_fields`), and linking into `ANTI - INDIA`, `ANTI - HINDU`, and `CJP` investigations.
+## 3. Dataset Ingestion & Evaluation (`scripts/`)
+- `scripts/evaluate_fmr_fnmr.py`: Parallel FMR/FNMR benchmark runner comparing `ArcFace` vs `AdaFace` across `11,500` labeled face pairs.
+- `scripts/process_datasets.py` & `scripts/extract_data.sh`: Dataset preprocessing and archive extraction helpers.
 
 ## 4. Unified Dark-Mode Frontend (`frontend/src/`)
 - **Pipeline-Aware UI:** `FaceDetectionOverlay.tsx` (`person_bbox` dashed boxes + `BLUR (GFPGAN)`/`SHARP` tags), `FaceScanLoader.tsx` (`SCRFD + YOLOv8-N` & `GFPGAN + AdaFace` stages), and `RescanStatusBanner.tsx` (`Start Rescan Now` + live progress).
@@ -34,3 +34,4 @@
 - **Stability Fixes:** `MediaViewerModal.tsx` non-passive wheel zoom, `LiveCameraPanel.tsx` exponential error backoff, `LoginPage.tsx` `.anim-auth-ring`, and `prefers-reduced-motion` support.
 
 See [SYSTEM_PIPELINES_AND_STRUCTURE.txt](SYSTEM_PIPELINES_AND_STRUCTURE.txt) for the full file inventory and all 12 step-by-step pipelines.
+

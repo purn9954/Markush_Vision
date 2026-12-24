@@ -101,10 +101,17 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
             </div>
           </div>
           <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>6. History, Jobs &amp; System Integrity</div>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>6. Live RTSP Surveillance &amp; OSINT Suite</div>
+            <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
+              2 FPS FFmpeg RTSP camera monitoring with watchlist WebSocket alerts, plus 19 OSINT tools,
+              username permutator, multi-engine consensus, and reverse-image verification.
+            </div>
+          </div>
+          <div style={{ background: "var(--surface-2)", padding: 14, borderRadius: 6, border: "1px solid var(--border)" }}>
+            <div style={{ fontWeight: 700, marginBottom: 6 }}>7. History, Jobs &amp; System Integrity</div>
             <div style={{ fontSize: "0.84rem", color: "var(--muted)", lineHeight: 1.5 }}>
               Save match snapshots to History, monitor background jobs in real time, audit storage usage,
-              repair Qdrant/PostgreSQL/disk mismatches, and export or customize database paths.
+              run 4× parallel Qdrant rescans, recompute centroids, and repair disk/DB mismatches.
             </div>
           </div>
         </div>
@@ -120,24 +127,24 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
             automatically rotated upright using JPEG EXIF metadata.
           </li>
           <li>
-            <strong style={{ color: "var(--text)" }}>SCRFD Detection + 2×2 Tiled Fallback:</strong>{" "}
-            <code>det_10g.onnx</code> locates faces and 5 facial landmarks (eyes, nose, mouth corners)
-            using CatmullRom resampling, with a 2×2 overlapping tile fallback for large group photos.
+            <strong style={{ color: "var(--text)" }}>Parallel SCRFD + YOLOv8-N Detection:</strong>{" "}
+            <code>det_10g.onnx</code> locates faces and 5 facial landmarks (with 2×2 tiled crowd fallback) in parallel with{" "}
+            <code>yolov8n.onnx</code> whole-body person detection, associating faces to person boxes via center containment.
           </li>
           <li>
-            <strong style={{ color: "var(--ink)" }}>Umeyama 112×112 Alignment &amp; Quality Scoring:</strong>{" "}
-            Each face is warped via a 2D similarity transform to canonical 112×112 coordinates,
-            scored for sharpness (Laplacian variance) and frontal symmetry, and optionally restored via GFPGAN if blurry.
+            <strong style={{ color: "var(--text)" }}>Umeyama 112×112 Alignment &amp; Blur-Gated GFPGAN:</strong>{" "}
+            Each face is warped via 5-point similarity transform to 112×112, scored for Laplacian sharpness (<code>&lt;45.0</code>)
+            and symmetry, and blurry faces are restored via <code>gfpgan.onnx</code> (512×512) with an AdaFace drift check (<code>≥0.45</code>).
           </li>
           <li>
-            <strong style={{ color: "var(--ink)" }}>AdaFace / ArcFace 512-D Embedding (Flip-TTA):</strong>{" "}
-            <code>adaface.onnx</code> (or <code>glintr100.onnx</code>) computes embeddings on both the original and
-            horizontally flipped face, averaging and L2-normalizing them for stronger age &amp; blur resilience.
+            <strong style={{ color: "var(--text)" }}>AdaFace 512-D Embedding (Flip-TTA):</strong>{" "}
+            <code>adaface.onnx</code> (BGR) computes embeddings on both the original and horizontally flipped face,
+            averaging and L2-normalizing them for stronger age, pose, and restoration resilience.
           </li>
           <li>
-            <strong style={{ color: "var(--text)" }}>Qdrant Vector Search &amp; Profile Assignment:</strong>{" "}
-            Cosine similarity search against Int8-quantized HNSW vectors in Qdrant matches an existing
-            person or creates a brand-new Person profile automatically.
+            <strong style={{ color: "var(--text)" }}>Qdrant Vector Search &amp; Centroids:</strong>{" "}
+            Cosine similarity search (default threshold <code>0.36</code>) against Int8-quantized HNSW face vectors and
+            person centroids in Qdrant, with 4× parallel Qdrant rescan &amp; <code>model_version</code> tracking.
           </li>
         </ol>
       </div>
@@ -148,10 +155,11 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
           <h3 style={{ marginTop: 0 }}>Backend Design (Rust)</h3>
           <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", lineHeight: 1.75, fontSize: "0.88rem" }}>
             <li><strong>API Server:</strong> Rust + <code>Axum</code> + <code>Tokio</code> async runtime</li>
-            <li><strong>ML Inference:</strong> <code>ort</code> (ONNX Runtime CPU) running SCRFD, AdaFace/ArcFace, optional GFPGAN &amp; YOLOv8-N</li>
-            <li><strong>Video Engine:</strong> <code>FFmpeg</code> streaming frame extraction + sharpest-frame track selection</li>
-            <li><strong>Relational DB:</strong> <code>PostgreSQL 16</code> + <code>PgBouncer</code> transaction pooling</li>
-            <li><strong>Vector DB:</strong> <code>Qdrant</code> HNSW + Int8 Scalar Quantization (512-D vectors)</li>
+            <li><strong>ML Inference:</strong> <code>ort</code> (ONNX Runtime CPU) running SCRFD, AdaFace, GFPGAN &amp; YOLOv8-N</li>
+            <li><strong>Video Engine:</strong> <code>FFmpeg</code> streaming frame extraction + IoU/cosine sharpest-frame track selection</li>
+            <li><strong>Relational DB:</strong> <code>PostgreSQL</code> + <code>PgBouncer</code> transaction pooling</li>
+            <li><strong>Vector DB:</strong> <code>Qdrant</code> HNSW + Int8 Scalar Quantization (512-D vectors + person centroids)</li>
+            <li><strong>OSINT &amp; Auth:</strong> Python OSINT toolkit (19 tools + permutator) + multi-frame admin face login (<code>≥0.60</code>)</li>
             <li><strong>Async Workers:</strong> Multi-worker <code>FOR UPDATE SKIP LOCKED</code> queue in <code>src/worker/</code></li>
           </ul>
         </div>
@@ -160,7 +168,7 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
           <h3 style={{ marginTop: 0 }}>Frontend Design (React)</h3>
           <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", lineHeight: 1.75, fontSize: "0.88rem" }}>
             <li><strong>Stack:</strong> <code>React 18</code> + <code>TypeScript</code> + <code>Vite</code> + <code>React Router</code></li>
-            <li><strong>Workstation Pages:</strong> Dashboard, Ingest &amp; Add Face, Face Match, 1:1 Verify, Subject Search, Person Profiles, Media Archive, Investigations, History, Background Jobs, Settings, System Info</li>
+            <li><strong>Workstation Pages:</strong> Dashboard, Ingest &amp; Add Face, Face Match, 1:1 Verify, Subject Search, Person Profiles, Media Archive, Investigations, Live Surveillance, Web Intelligence &amp; OSINT, History, Background Jobs, Admin Security, Settings, System Info</li>
             <li><strong>Visual Tools:</strong> Interactive bounding-box face maps, video track overlay player, draggable investigation diagrams, PDF dossier &amp; case export, <code>Ctrl+K</code> command palette</li>
             <li><strong>State &amp; Controls:</strong> Persistent page state across navigation, drag-and-drop profile merging, watchlist alert banners, live camera session log</li>
             <li><strong>Mobile &amp; LAN HTTPS:</strong> Responsive phone layout + Nginx TLS proxy for phone live camera over Wi-Fi</li>

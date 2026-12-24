@@ -31,7 +31,20 @@
 ## 4. Unified Dark-Mode Frontend (`frontend/src/`)
 - **Pipeline-Aware UI:** `FaceDetectionOverlay.tsx` (`person_bbox` dashed boxes + `BLUR (GFPGAN)`/`SHARP` tags), `FaceScanLoader.tsx` (`SCRFD + YOLOv8-N` & `GFPGAN + AdaFace` stages), and `RescanStatusBanner.tsx` (`Start Rescan Now` + live progress).
 - **Large-Case Scalability:** `InvestigationDetailPage.tsx` collapsible `PRIORITY WATCHLIST ALERT` banner, subject search/filter pills, and `48`-card lazy pagination; `PersonsPage.tsx` uniform `4/5` cards with 3-line bio clamp.
-- **Stability Fixes:** `MediaViewerModal.tsx` non-passive wheel zoom, `LiveCameraPanel.tsx` exponential error backoff, `LoginPage.tsx` `.anim-auth-ring`, and `prefers-reduced-motion` support.
+- **Stability Fixes:** `MediaViewerModal.tsx` non-passive wheel zoom and broken-image fallback, `LiveCameraPanel.tsx` exponential error backoff, `LoginPage.tsx` `.anim-auth-ring`, `RescanStatusBanner.tsx` interval ref fix, `RelationshipGraph.tsx` 150-node cap + responsive theme vars, and `prefers-reduced-motion` support.
+
+## 5. Scale, Passive Anti-Spoofing & Security Hardening
+- **Passive Face Anti-Spoofing (`src/ml/liveness.rs`, `minifasnetv2.onnx`):**
+  - Added `LivenessDetector` (`[B, 3, 80, 80]` 2.7× BGR crop, softmax live score) enforcing `avg_liveness >= 0.50` on Admin Face Login (`src/api/auth.rs`) and exposing `liveness_score` in live face search (`src/api/search.rs`).
+- **Whole-Body Person Re-Identification (`src/ml/body_reid.rs`, `osnet_x0_25_msmt17.onnx`):**
+  - Added optional OSNet body Re-ID embedder (`[B, 3, 256, 128]`) paired with `yolov8n.onnx` for video track continuity.
+- **Database Scale & Keyset Cursor Pagination (`migrations/019_pg_trgm_and_indexes.sql`, `020_processing_jobs_indexes.sql`):**
+  - Added PostgreSQL `pg_trgm` GIN indexes for fast person search, `processing_jobs` partial/composite indexes, and keyset cursor pagination (`list_persons_cursor`, `list_media_cursor`) alongside `@tanstack/react-virtual` frontend grids.
+- **OSINT & Auth Hardening:**
+  - Hardened `validate_public_url` / `validate_public_url_dns` against IPv4-mapped IPv6 (`::ffff:127.0.0.1`) and DNS rebinding, added 60s Python subprocess timeouts (`kill_on_drop`), fixed `live_search.py` future cancellation and `verification.py` confidence bands.
+  - Switched auth rate limiting to `ConnectInfo<SocketAddr>` (`src/main.rs`, `src/api/auth.rs`), added watchlist ownership checks in `remove_watchlist_member`, export path-traversal validation, persistent `runtime_settings.json`, and 1s health TCP timeout.
+- **CCTV Reliability & Tuning (`src/cctv/mod.rs`):**
+  - Added 10s RTSP read timeout, periodic `is_active` re-checks, 30s TTL watchlist caching, empty-watchlist guard, configurable `cctv_match_threshold` (default `0.60` in Settings UI), `MAX_ACTIVE_CAMERAS` cap, exact `snapshot_jpeg_b64` alert frames, and 30-day `cctv_sightings` retention cleanup.
 
 See [SYSTEM_PIPELINES_AND_STRUCTURE.txt](SYSTEM_PIPELINES_AND_STRUCTURE.txt) for the full file inventory and all 12 step-by-step pipelines.
 

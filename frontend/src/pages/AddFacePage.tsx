@@ -60,6 +60,7 @@ export function AddFacePage({ userId }: { userId: string }) {
   const [importing, setImporting] = useState(false);
   const [summary, setSummary] = useState<MediaSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [failedFiles, setFailedFiles] = useState<Array<{ name: string; reason: string }>>([]);
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number; filename: string } | null>(null);
   const [jobsPage, setJobsPage] = useState(1);
   const JOBS_PAGE_SIZE = 20;
@@ -173,6 +174,7 @@ export function AddFacePage({ userId }: { userId: string }) {
     setUploading(true);
     setGlobalLoading(true);
     setError(null);
+    setFailedFiles([]);
     setUploadProgress({ done: 0, total: fileArray.length, filename: fileArray[0]?.name ?? "" });
 
     let processedCount = 0;
@@ -198,8 +200,9 @@ export function AddFacePage({ userId }: { userId: string }) {
               const res = await uploadMedia(userId, file);
               const initial = await getMediaStatus(userId, res.media_id);
               setJobs((prev) => [initial, ...prev].slice(0, 200));
-            } catch {
+            } catch (err) {
               failedCount += 1;
+              setFailedFiles((prev) => [...prev, { name: file.name, reason: (err as Error).message }].slice(0, 100));
             } finally {
               processedCount += 1;
               if (processedCount % 5 === 0 || processedCount === fileArray.length) {
@@ -256,6 +259,7 @@ export function AddFacePage({ userId }: { userId: string }) {
             }
           } catch (fileErr) {
             failedCount += 1;
+            setFailedFiles((prev) => [...prev, { name: file.name, reason: (fileErr as Error).message }].slice(0, 100));
             if (fileArray.length <= 5) {
               notify(`"${file.name}" failed: ${(fileErr as Error).message}`, "err");
             }
@@ -625,6 +629,22 @@ export function AddFacePage({ userId }: { userId: string }) {
               currentFileIndex={uploadProgress?.done}
               totalFiles={uploadProgress?.total}
             />
+          )}
+
+          {/* Failed Upload Details */}
+          {failedFiles.length > 0 && (
+            <details className="error-banner" style={{ padding: "10px 14px" }}>
+              <summary className="mono" style={{ cursor: "pointer", fontSize: "0.78rem", fontWeight: 700 }}>
+                {failedFiles.length} FAILED UPLOAD(S) — Click to inspect reasons
+              </summary>
+              <ul style={{ margin: "8px 0 0", paddingLeft: 18, fontSize: "0.78rem" }}>
+                {failedFiles.map((f, idx) => (
+                  <li key={`${f.name}-${idx}`}>
+                    <strong>{f.name}</strong>: {f.reason}
+                  </li>
+                ))}
+              </ul>
+            </details>
           )}
 
           {/* Recently Saved Profiles Bar */}

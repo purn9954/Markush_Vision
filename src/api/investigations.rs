@@ -304,7 +304,7 @@ pub async fn analyze_investigation_media(
         )
     };
 
-    let mut matched_results = Vec::new();
+    let mut matched_results: Vec<Value> = Vec::new();
     let mut auto_created_results = Vec::new();
     let mut staged_faces_all: Vec<ExtractedFace> = Vec::new();
     let mut staged_previews = Vec::new();
@@ -467,13 +467,32 @@ pub async fn analyze_investigation_media(
                         "watchlist_reason": person.watchlist_reason
                     }));
 
-                    matched_results.push(json!({
-                        "person": person,
-                        "similarity": best.similarity,
-                        "source_filename": filename,
-                        "crop_path": crop_key,
-                        "timestamp_ms": timestamp_ms
-                    }));
+                    if let Some(existing) = matched_results.iter_mut().find(|entry| {
+                        entry.get("person").and_then(|p| p.get("id")).and_then(|v| v.as_str())
+                            == Some(&person.id.to_string())
+                    }) {
+                        let prev_sim = existing
+                            .get("similarity")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0) as f32;
+                        if best.similarity > prev_sim {
+                            *existing = json!({
+                                "person": person,
+                                "similarity": best.similarity,
+                                "source_filename": filename,
+                                "crop_path": crop_key,
+                                "timestamp_ms": timestamp_ms
+                            });
+                        }
+                    } else {
+                        matched_results.push(json!({
+                            "person": person,
+                            "similarity": best.similarity,
+                            "source_filename": filename,
+                            "crop_path": crop_key,
+                            "timestamp_ms": timestamp_ms
+                        }));
+                    }
                     continue;
                 }
             }

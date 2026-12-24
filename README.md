@@ -39,7 +39,7 @@
   - **Face Detection:** SCRFD-10GF (`det_10g.onnx`) + EXIF auto-orientation + `CatmullRom` resampling + 2×2 tiled fallback for large group photos.
   - **Person Detection (Parallel):** YOLOv8-N (`yolov8n.onnx`, `[1, 3, 640, 640]` → `[1, 84, 8400]`) runs in parallel with SCRFD and associates faces to whole-body `person_bbox` via center containment.
   - **Alignment & Blur-Gated Restoration:** 5-point Umeyama `112×112` similarity transform, Laplacian blur scoring (`<45.0`), and blur-gated GFPGAN v1.4 (`gfpgan.onnx`, `512×512`) restoration with an AdaFace identity-drift check (`>= 0.45`).
-  - **Embeddings:** AdaFace (`adaface.onnx`, BGR, 512-D) with Horizontal-Flip Test-Time Augmentation (TTA) and calibrated `FACE_MATCH_THRESHOLD=0.36`.
+  - **Embeddings & Anti-Spoofing:** AdaFace (`adaface.onnx`, BGR, 512-D) with Horizontal-Flip Test-Time Augmentation (TTA), calibrated `FACE_MATCH_THRESHOLD=0.36`, optional OSNet body Re-ID (`osnet_x0_25_msmt17.onnx`), and MiniFASNetV2 (`minifasnetv2.onnx`) passive anti-spoofing.
 - **Video Pipeline (`src/video/`):** FFmpeg streaming `image2pipe` MJPEG + IoU/cosine track grouping + top-3 sharpest `track_mean_embedding()`.
 - **Databases (`src/db/`):**
   - **PostgreSQL 16 + PgBouncer:** Relational metadata, `faces.model_version` tracking, and `FOR UPDATE SKIP LOCKED` async job queue (`MAX_CLIENT_CONN=1000`).
@@ -55,7 +55,7 @@
 ## Option 1: Run With Docker (Recommended — One Command)
 
 ### 1. Place ONNX Models in `./models/`
-Place `det_10g.onnx`, `adaface.onnx`, and optional `gfpgan.onnx` / `yolov8n.onnx` into `/home/purn/face/models/` (see `models/README.md`).
+Place `det_10g.onnx`, `adaface.onnx`, and optional `gfpgan.onnx` / `yolov8n.onnx` / `osnet_x0_25_msmt17.onnx` / `minifasnetv2.onnx` into `/home/purn/face/models/` (see `models/README.md`).
 
 ### 2. Start the Entire Stack
 ```bash

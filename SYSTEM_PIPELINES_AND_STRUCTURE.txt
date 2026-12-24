@@ -22,6 +22,8 @@ A. Backend (Rust / Axum / Tokio / SQLx / ORT) — src/
   - src/ml/quality.rs              : Laplacian variance blur score + landmark pose symmetry + overall quality score
   - src/ml/restorer.rs             : GfpganRestorer (gfpgan.onnx, 112->512->112 restoration)
   - src/ml/embedder.rs             : ArcFaceEmbedder (supports AdaFace BGR/RGB auto-detect, Flip-TTA, L2 normalize, cosine_similarity)
+  - src/ml/body_reid.rs            : BodyReidEmbedder (osnet_x0_25_msmt17.onnx, [B,3,256,128] whole-body Re-ID)
+  - src/ml/liveness.rs             : LivenessDetector (minifasnetv2.onnx, [B,3,80,80] 2.7x BGR passive anti-spoofing)
 
   Database Layer (src/db/):
   - src/db/mod.rs                  : Re-exports PostgresRepo, VectorRepo
@@ -53,8 +55,9 @@ A. Backend (Rust / Axum / Tokio / SQLx / ORT) — src/
   - src/api/ws.rs                  : /api/v1/ws real-time CCTV alert WebSocket
 
 B. SQL Migrations — migrations/
-  - 001_initial_schema.sql .. 017_face_model_version.sql (users, persons, faces, media, processing_jobs, investigations,
-    investigation_persons/documents/notes/events, auth, OSINT tier 1/2/3/clusters/seeds, faces.model_version)
+  - 001_initial_schema.sql .. 020_processing_jobs_indexes.sql (users, persons, faces, media, processing_jobs, investigations,
+    investigation_persons/documents/notes/events, auth, OSINT tier 1/2/3/clusters/seeds, faces.model_version,
+    cross-case timelines/clusters, pg_trgm GIN indexes, processing_jobs status/media indexes)
 
 C. Active ONNX Models — models/
   - models/det_10g.onnx            : SCRFD-10GF face & 5-landmark detector (17M)

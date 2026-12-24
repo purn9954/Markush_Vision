@@ -1,6 +1,8 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
+  DbBackupManifest,
+  DbOverviewResponse,
   ExportDataResponse,
   IntegrityCheckResponse,
   PathsResponse,
@@ -8,15 +10,22 @@ import {
   RuntimeSettings,
   StorageUsageResponse,
   checkIntegrity,
+  cleanupUnnamedEmpty,
+  createDbBackup,
+  deleteDbBackup,
   exportAllData,
   getCustomFieldSchema,
+  getDbOverview,
   getPathsConfig,
   getSettings,
   getStorageUsage,
+  listDbBackups,
   recomputeCentroids,
   repairIntegrity,
   resetAllData,
   resetPathsConfig,
+  restoreDbBackup,
+  runDbMaintenance,
   savePathsConfig,
   setCustomFieldSchema,
   updateSettings,
@@ -48,6 +57,24 @@ export function SettingsPage({ userId }: { userId: string }) {
   const [includeMigrations, setIncludeMigrations] = useState(true);
   const [includeModels, setIncludeModels] = useState(true);
   const [exportingData, setExportingData] = useState(false);
+
+  // Database Management & Automation State
+  const [dbOverview, setDbOverview] = useState<DbOverviewResponse | null>(null);
+  const [dbBackups, setDbBackups] = useState<DbBackupManifest[]>([]);
+  const [dbPreview, setDbPreview] = useState<Record<string, number> | null>(null);
+  const [runningMaint, setRunningMaint] = useState(false);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [cleaningEmpty, setCleaningEmpty] = useState(false);
+
+  async function refreshDbManagement() {
+    try {
+      const [ov, bk] = await Promise.all([getDbOverview(userId), listDbBackups(userId)]);
+      setDbOverview(ov);
+      setDbBackups(bk.backups);
+    } catch {
+      // Ignore transient errors on initial load
+    }
+  }
   const [lastExport, setLastExport] = useState<ExportDataResponse | null>(null);
   const [recomputingCentroids, setRecomputingCentroids] = useState(false);
 
@@ -171,6 +198,7 @@ export function SettingsPage({ userId }: { userId: string }) {
     void getCustomFieldSchema(userId)
       .then((fields) => setCustomFieldsSchema(fields))
       .catch(() => {});
+    void refreshDbManagement();
   }, [userId, setGlobalLoading]);
 
   async function handleSavePaths(e: FormEvent) {
@@ -802,6 +830,384 @@ export function SettingsPage({ userId }: { userId: string }) {
             )}
           </div>
         )}
+      </div>
+
+      {/* End-to-End Database Management & Automation */}
+      <div className="card" style={{ borderColor: "rgba(37, 99, 235, 0.35)" }}>
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10, marginBottom: 12 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Database Management &amp; Automation</h3>
+            <p style={{ margin: "4px 0 0", fontSize: "0.84rem", color: "var(--muted)" }}>
+              PostgreSQL &amp; Qdrant table telemetry, transactional retention maintenance, and verified backups.
+            </p>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <button type="button" className="btn btn-secondary" onClick={() => void refreshDbManagement()}>
+              Refresh DB Stats
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={runningMaint}
+              onClick={async () => {
+                setRunningMaint(true);
+                try {
+                  const res = await runDbMaintenance(userId, true);
+                  setDbPreview(res.preview ?? null);
+                  notify("Dry-run preview completed (no rows modified).", "info");
+                } catch (err) {
+                  notify((err as Error).message, "err");
+                } finally {
+                  setRunningMaint(false);
+                }
+              }}
+            >
+              Preview Maintenance (Dry Run)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={runningMaint}
+              onClick={async () => {
+                setRunningMaint(true);
+                try {
+                  const res = await runDbMaintenance(userId, false);
+                  setDbPreview(null);
+                  notify(`Maintenance completed in ${res.duration_ms}ms.`, "ok");
+                  await refreshDbManagement();
+                } catch (err) {
+                  notify((err as Error).message, "err");
+                } finally {
+                  setRunningMaint(false);
+                }
+              }}
+            >
+              {runningMaint ? "Running..." : "Run Maintenance Now"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={cleaningEmpty}
+              onClick={async () => {
+                setCleaningEmpty(true);
+                try {
+                  const res = await cleanupUnnamedEmpty(userId);
+                  notify(`Removed ${res.deleted} empty unnamed profile(s).`, "ok");
+                  await refreshDbManagement();
+                } catch (err) {
+                  notify((err as Error).message, "err");
+                } finally {
+                  setCleaningEmpty(false);
+                }
+              }}
+            >
+              {cleaningEmpty ? "Cleaning..." : "Clean Empty Unnamed"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={creatingBackup}
+              onClick={async () => {
+                setCreatingBackup(true);
+                try {
+                  const res = await createDbBackup(userId);
+                  notify(`Backup created & verified: ${res.backup.db_file}`, "ok");
+                  await refreshDbManagement();
+                } catch (err) {
+                  notify((err as Error).message, "err");
+                } finally {
+                  setCreatingBackup(false);
+                }
+              }}
+            >
+              {creatingBackup ? "Backing up..." : "Create Backup Now"}
+            </button>
+          </div>
+        </div>
+
+        {(dbOverview?.automation.last_maintenance_error || dbOverview?.automation.last_backup_error) && (
+          <div className="error-banner" style={{ marginBottom: 12, fontSize: "0.82rem" }}>
+            {dbOverview.automation.last_maintenance_error && (
+              <div>Last Maintenance Error: {dbOverview.automation.last_maintenance_error}</div>
+            )}
+            {dbOverview.automation.last_backup_error && (
+              <div>Last Backup Error: {dbOverview.automation.last_backup_error}</div>
+            )}
+          </div>
+        )}
+
+        {dbPreview && (
+          <div
+            className="mono"
+            style={{
+              marginBottom: 12,
+              padding: 10,
+              borderRadius: 6,
+              background: "var(--surface-alt)",
+              border: "1px solid var(--border-strong)",
+              fontSize: "0.78rem",
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 14,
+            }}
+          >
+            <span>DRY-RUN PREVIEW:</span>
+            <span>Jobs to prune: <strong>{dbPreview.jobs_to_prune ?? 0}</strong></span>
+            <span>Sightings to prune: <strong>{dbPreview.sightings_to_prune ?? 0}</strong></span>
+            <span>Expired sessions: <strong>{dbPreview.expired_sessions_to_prune ?? 0}</strong></span>
+            <span>Audit logs to prune: <strong>{dbPreview.audit_to_prune ?? 0}</strong></span>
+            <span>Missing faces: <strong>{dbPreview.missing_face_rows ?? 0}</strong></span>
+            <span>Missing media: <strong>{dbPreview.missing_media_rows ?? 0}</strong></span>
+          </div>
+        )}
+
+        {dbOverview && (
+          <>
+            <div
+              className="mono"
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 16,
+                padding: 10,
+                borderRadius: 6,
+                background: "var(--surface-alt)",
+                border: "1px solid var(--border)",
+                fontSize: "0.78rem",
+                marginBottom: 12,
+              }}
+            >
+              <span>PG: <strong>{dbOverview.postgres_version}</strong></span>
+              <span>DB SIZE: <strong>{(dbOverview.database_size_bytes / (1024 * 1024)).toFixed(1)} MB</strong></span>
+              <span>QDRANT ({dbOverview.qdrant.collection}): <strong>{dbOverview.qdrant.points_count ?? "?"}</strong></span>
+              {dbOverview.disk_free_bytes != null && (
+                <span>DISK FREE: <strong>{(dbOverview.disk_free_bytes / (1024 * 1024 * 1024)).toFixed(2)} GB</strong></span>
+              )}
+              <span>LAST MAINT: <strong>{dbOverview.automation.last_maintenance_at ? new Date(dbOverview.automation.last_maintenance_at).toLocaleString() : "Never"}</strong></span>
+              <span>LAST BACKUP: <strong>{dbOverview.automation.last_backup_at ? new Date(dbOverview.automation.last_backup_at).toLocaleString() : "Never"}</strong></span>
+            </div>
+
+            <div style={{ overflowX: "auto", marginBottom: 14 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.8rem" }}>
+                <thead>
+                  <tr style={{ textAlign: "left", borderBottom: "1px solid var(--border)", color: "var(--muted)" }}>
+                    <th style={{ padding: "6px 8px" }}>Table</th>
+                    <th style={{ padding: "6px 8px" }}>Est. Rows</th>
+                    <th style={{ padding: "6px 8px" }}>Total Size</th>
+                    <th style={{ padding: "6px 8px" }}>Last Vacuum</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dbOverview.tables.map((t) => (
+                    <tr key={t.table_name} style={{ borderBottom: "1px solid var(--border)" }}>
+                      <td className="mono" style={{ padding: "6px 8px" }}>{t.table_name}</td>
+                      <td className="mono" style={{ padding: "6px 8px" }}>{t.row_estimate.toLocaleString()}</td>
+                      <td className="mono" style={{ padding: "6px 8px" }}>{t.size_pretty}</td>
+                      <td className="mono" style={{ padding: "6px 8px", color: "var(--muted)" }}>
+                        {t.last_vacuum ? t.last_vacuum.slice(0, 19) : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {settings && (
+          <div style={{ paddingTop: 10, borderTop: "1px solid var(--border)", marginBottom: 14 }}>
+            <h4 style={{ margin: "0 0 10px" }}>Automation &amp; Retention Policy</h4>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10, marginBottom: 10 }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.82rem", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.auto_maintenance_enabled)}
+                  onChange={(e) => setSettings({ ...settings, auto_maintenance_enabled: e.target.checked })}
+                />
+                Auto-Maintenance Enabled
+              </label>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "0.82rem", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={settings.auto_backup_enabled ?? true}
+                  onChange={(e) => setSettings({ ...settings, auto_backup_enabled: e.target.checked })}
+                />
+                Auto-Backup Enabled
+              </label>
+              <div>
+                <label className="field-label">Maint. Interval (hrs)</label>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={168}
+                  value={settings.maintenance_interval_hours ?? 12}
+                  onChange={(e) => setSettings({ ...settings, maintenance_interval_hours: parseInt(e.target.value, 10) || 12 })}
+                />
+              </div>
+              <div>
+                <label className="field-label">Backup Interval (hrs)</label>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={168}
+                  value={settings.backup_interval_hours ?? 24}
+                  onChange={(e) => setSettings({ ...settings, backup_interval_hours: parseInt(e.target.value, 10) || 24 })}
+                />
+              </div>
+              <div>
+                <label className="field-label">Keep Backups</label>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={settings.backup_keep_count ?? 14}
+                  onChange={(e) => setSettings({ ...settings, backup_keep_count: parseInt(e.target.value, 10) || 14 })}
+                />
+              </div>
+              <div>
+                <label className="field-label">Jobs Retention (days)</label>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={settings.retention_jobs_days ?? 30}
+                  onChange={(e) => setSettings({ ...settings, retention_jobs_days: parseInt(e.target.value, 10) || 30 })}
+                />
+              </div>
+              <div>
+                <label className="field-label">Sightings Retention (days)</label>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={settings.retention_sightings_days ?? 14}
+                  onChange={(e) => setSettings({ ...settings, retention_sightings_days: parseInt(e.target.value, 10) || 14 })}
+                />
+              </div>
+              <div>
+                <label className="field-label">Audit Retention (0=forever)</label>
+                <input
+                  className="input"
+                  type="number"
+                  min={0}
+                  max={3650}
+                  value={settings.retention_audit_days ?? 365}
+                  onChange={(e) => setSettings({ ...settings, retention_audit_days: parseInt(e.target.value, 10) || 0 })}
+                />
+              </div>
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end" }}>
+              <div style={{ flex: "1 1 280px" }}>
+                <label className="field-label">Backup Directory (blank = storage_root/backups)</label>
+                <input
+                  className="input"
+                  value={settings.backup_dir ?? ""}
+                  onChange={(e) => setSettings({ ...settings, backup_dir: e.target.value })}
+                  placeholder="/path/to/backups (optional)"
+                />
+              </div>
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={async () => {
+                  setSaving(true);
+                  try {
+                    const updated = await updateSettings(userId, settings);
+                    setSettings(updated);
+                    notify("Automation settings saved.", "ok");
+                    await refreshDbManagement();
+                  } catch (err) {
+                    notify((err as Error).message, "err");
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+              >
+                {saving ? "Saving..." : "Save Automation Settings"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div>
+          <h4 style={{ margin: "0 0 8px" }}>Backup History ({dbBackups.length})</h4>
+          {dbBackups.length === 0 ? (
+            <div style={{ fontSize: "0.82rem", color: "var(--muted)" }}>No database backups created yet.</div>
+          ) : (
+            <div style={{ display: "grid", gap: 6 }}>
+              {dbBackups.map((b) => (
+                <div
+                  key={b.db_file}
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "8px 10px",
+                    borderRadius: 6,
+                    background: "var(--surface-alt)",
+                    border: "1px solid var(--border)",
+                    fontSize: "0.8rem",
+                  }}
+                >
+                  <div className="mono">
+                    <strong>{b.db_file}</strong>{" "}
+                    <span style={{ color: "var(--muted)" }}>
+                      · {(b.db_size_bytes / (1024 * 1024)).toFixed(2)} MB
+                      {b.qdrant_file ? ` + Qdrant ${(b.qdrant_size_bytes / (1024 * 1024)).toFixed(2)} MB` : ""}
+                      {" · "}PG {b.postgres_version}
+                      {b.verified ? " · verified ✓" : ""}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: "4px 8px", fontSize: "0.75rem" }}
+                      onClick={async () => {
+                        const expected = `RESTORE FROM ${b.db_file}`;
+                        const typed = window.prompt(`DANGER: This overwrites PostgreSQL data.\nType "${expected}" to confirm:`);
+                        if (!typed) return;
+                        try {
+                          await restoreDbBackup(userId, b.db_file, typed);
+                          notify(`Restored PostgreSQL from ${b.db_file}`, "ok");
+                          await refreshDbManagement();
+                        } catch (err) {
+                          notify((err as Error).message, "err");
+                        }
+                      }}
+                    >
+                      Restore
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      style={{ padding: "4px 8px", fontSize: "0.75rem" }}
+                      onClick={async () => {
+                        try {
+                          await deleteDbBackup(userId, b.db_file);
+                          notify(`Deleted backup ${b.db_file}`, "info");
+                          await refreshDbManagement();
+                        } catch (err) {
+                          notify((err as Error).message, "err");
+                        }
+                      }}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="card" style={{ marginBottom: 18 }}>

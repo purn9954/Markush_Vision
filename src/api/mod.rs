@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod auth;
 pub mod cctv;
+pub mod db_admin;
 pub mod health;
 pub mod investigations;
 pub mod jobs;
@@ -395,6 +396,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/rescan-qdrant/status", get(admin::get_qdrant_rescan_status))
         .route("/api/v1/admin/recompute-centroids", post(admin::recompute_centroids))
         .route("/api/v1/admin/audit-log", get(admin::get_audit_log))
+        .route("/api/v1/admin/db/overview", get(db_admin::get_db_overview))
+        .route("/api/v1/admin/db/maintenance/run", post(db_admin::run_db_maintenance))
+        .route("/api/v1/admin/db/cleanup-unnamed-empty", post(db_admin::cleanup_unnamed_empty))
+        .route("/api/v1/admin/db/backup", post(db_admin::create_db_backup))
+        .route("/api/v1/admin/db/backups", get(db_admin::list_db_backups))
+        .route("/api/v1/admin/db/backups/:filename", delete(db_admin::delete_db_backup))
+        .route("/api/v1/admin/db/restore", post(db_admin::restore_db_backup))
         .route("/api/v1/admin/reset-all", delete(admin::reset_all_data))
         .nest_service("/storage", ServeDir::new(storage_root))
         .layer(middleware::from_fn_with_state(

@@ -157,42 +157,74 @@ async fn main() -> anyhow::Result<()> {
     });
     spawn_worker_pool(worker_ctx, cfg.worker_concurrency);
 
+    // Background database maintenance & backup automation scheduler (checks every 15m)
     let sweep_pg = pg.clone();
     let sweep_qdrant = qdrant.clone();
-    let sweep_storage_root = cfg.storage_root.clone();
+    let sweep_cfg = cfg.clone();
+    let sweep_settings = Arc::clone(&settings);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
-        // Skip immediate startup tick; run every 6 hours
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
+        // Skip immediate startup tick
         interval.tick().await;
+        let mut last_maint = std::time::Instant::now();
+        let mut last_backup = std::time::Instant::now();
         loop {
             interval.tick().await;
-            if let Ok(users) = sqlx::query_as::<_, (uuid::Uuid,)>("SELECT id FROM users")
-                .fetch_all(sweep_pg.pool())
-                .await
-            {
-                for (uid,) in users {
-                    match api::admin::run_integrity_repair_for_user(
+            let cur_settings = sweep_settings.read().await.clone();
+
+            if cur_settings.auto_maintenance_enabled {
+                let due_secs = cur_settings.maintenance_interval_hours.clamp(1, 168) * 3600;
+                if last_maint.elapsed().as_secs() >= due_secs {
+                    match api::db_admin::run_maintenance_internal(
                         &sweep_pg,
                         &sweep_qdrant,
-                        &sweep_storage_root,
-                        uid,
+                        &sweep_cfg.storage_root,
+                        &cur_settings,
+                        false,
+                        "system_auto",
                     )
                     .await
                     {
-                        Ok(summary) => {
-                            tracing::info!(user_id = %uid, %summary, "Scheduled 6h integrity sweep completed");
+                        Ok(val) => {
+                            last_maint = std::time::Instant::now();
+                            tracing::info!(?val, "Scheduled database maintenance completed");
                         }
                         Err(e) => {
-                            tracing::warn!(user_id = %uid, error = %e, "Scheduled 6h integrity sweep failed");
+                            api::db_admin::automation_status_store()
+                                .write()
+                                .await
+                                .last_maintenance_error = Some(e.to_string());
+                            tracing::warn!(error = %e, "Scheduled database maintenance failed");
                         }
                     }
                 }
             }
-            let _ = sqlx::query(
-                "DELETE FROM cctv_sightings WHERE created_at < NOW() - INTERVAL '30 days'",
-            )
-            .execute(sweep_pg.pool())
-            .await;
+
+            if cur_settings.auto_backup_enabled {
+                let due_secs = cur_settings.backup_interval_hours.clamp(1, 168) * 3600;
+                if last_backup.elapsed().as_secs() >= due_secs {
+                    match api::db_admin::run_backup_internal(
+                        &sweep_cfg,
+                        &sweep_pg,
+                        &cur_settings,
+                        "system_auto",
+                    )
+                    .await
+                    {
+                        Ok(manifest) => {
+                            last_backup = std::time::Instant::now();
+                            tracing::info!(file = %manifest.db_file, "Scheduled database backup completed");
+                        }
+                        Err(e) => {
+                            api::db_admin::automation_status_store()
+                                .write()
+                                .await
+                                .last_backup_error = Some(e.to_string());
+                            tracing::warn!(error = %e, "Scheduled database backup failed");
+                        }
+                    }
+                }
+            }
         }
     });
 

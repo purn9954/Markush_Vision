@@ -24,10 +24,49 @@ pub struct RuntimeSettings {
     pub min_index_quality: f32,
     #[serde(default = "default_cctv_match_threshold")]
     pub cctv_match_threshold: f32,
+    #[serde(default)]
+    pub auto_maintenance_enabled: bool,
+    #[serde(default = "default_maintenance_interval_hours")]
+    pub maintenance_interval_hours: u64,
+    #[serde(default = "default_retention_jobs_days")]
+    pub retention_jobs_days: i64,
+    #[serde(default = "default_retention_sightings_days")]
+    pub retention_sightings_days: i64,
+    #[serde(default = "default_retention_audit_days")]
+    pub retention_audit_days: i64,
+    #[serde(default = "default_true")]
+    pub auto_backup_enabled: bool,
+    #[serde(default = "default_backup_interval_hours")]
+    pub backup_interval_hours: u64,
+    #[serde(default = "default_backup_keep_count")]
+    pub backup_keep_count: usize,
+    #[serde(default)]
+    pub backup_dir: String,
 }
 
 fn default_cctv_match_threshold() -> f32 {
     0.60
+}
+fn default_maintenance_interval_hours() -> u64 {
+    12
+}
+fn default_retention_jobs_days() -> i64 {
+    30
+}
+fn default_retention_sightings_days() -> i64 {
+    14
+}
+fn default_retention_audit_days() -> i64 {
+    365
+}
+fn default_true() -> bool {
+    true
+}
+fn default_backup_interval_hours() -> u64 {
+    24
+}
+fn default_backup_keep_count() -> usize {
+    14
 }
 
 impl From<&AppConfig> for RuntimeSettings {
@@ -44,6 +83,15 @@ impl From<&AppConfig> for RuntimeSettings {
             crowd_recall_mode: false,
             min_index_quality: 0.25,
             cctv_match_threshold: default_cctv_match_threshold(),
+            auto_maintenance_enabled: false,
+            maintenance_interval_hours: default_maintenance_interval_hours(),
+            retention_jobs_days: default_retention_jobs_days(),
+            retention_sightings_days: default_retention_sightings_days(),
+            retention_audit_days: default_retention_audit_days(),
+            auto_backup_enabled: true,
+            backup_interval_hours: default_backup_interval_hours(),
+            backup_keep_count: default_backup_keep_count(),
+            backup_dir: String::new(),
         }
     }
 }
@@ -78,6 +126,15 @@ pub struct UpdateSettingsBody {
     pub crowd_recall_mode: Option<bool>,
     pub min_index_quality: Option<f32>,
     pub cctv_match_threshold: Option<f32>,
+    pub auto_maintenance_enabled: Option<bool>,
+    pub maintenance_interval_hours: Option<u64>,
+    pub retention_jobs_days: Option<i64>,
+    pub retention_sightings_days: Option<i64>,
+    pub retention_audit_days: Option<i64>,
+    pub auto_backup_enabled: Option<bool>,
+    pub backup_interval_hours: Option<u64>,
+    pub backup_keep_count: Option<usize>,
+    pub backup_dir: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +181,43 @@ pub async fn update_settings(
     }
     if let Some(v) = body.cctv_match_threshold {
         settings.cctv_match_threshold = v.clamp(0.2, 0.95);
+    }
+    if let Some(v) = body.auto_maintenance_enabled {
+        settings.auto_maintenance_enabled = v;
+    }
+    if let Some(v) = body.maintenance_interval_hours {
+        settings.maintenance_interval_hours = v.clamp(1, 168);
+    }
+    if let Some(v) = body.retention_jobs_days {
+        settings.retention_jobs_days = v.clamp(1, 3650);
+    }
+    if let Some(v) = body.retention_sightings_days {
+        settings.retention_sightings_days = v.clamp(1, 3650);
+    }
+    if let Some(v) = body.retention_audit_days {
+        settings.retention_audit_days = v.clamp(0, 3650);
+    }
+    if let Some(v) = body.auto_backup_enabled {
+        settings.auto_backup_enabled = v;
+    }
+    if let Some(v) = body.backup_interval_hours {
+        settings.backup_interval_hours = v.clamp(1, 168);
+    }
+    if let Some(v) = body.backup_keep_count {
+        settings.backup_keep_count = v.clamp(1, 100);
+    }
+    if let Some(ref v) = body.backup_dir {
+        let trimmed = v.trim().to_string();
+        if !trimmed.is_empty()
+            && PathBuf::from(&trimmed)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(AppError::BadRequest(
+                "Path traversal ('..') is not allowed in backup_dir".to_string(),
+            ));
+        }
+        settings.backup_dir = trimmed;
     }
 
     settings.save_to_storage(&state.config.storage_root);

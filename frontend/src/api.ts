@@ -254,6 +254,15 @@ export interface RuntimeSettings {
   crowd_recall_mode?: boolean;
   min_index_quality?: number;
   cctv_match_threshold?: number;
+  auto_maintenance_enabled?: boolean;
+  maintenance_interval_hours?: number;
+  retention_jobs_days?: number;
+  retention_sightings_days?: number;
+  retention_audit_days?: number;
+  auto_backup_enabled?: boolean;
+  backup_interval_hours?: number;
+  backup_keep_count?: number;
+  backup_dir?: string;
 }
 
 export interface MediaSummary {
@@ -1563,6 +1572,100 @@ export async function checkIntegrity(userId: string): Promise<IntegrityCheckResp
 export async function repairIntegrity(userId: string): Promise<IntegrityRepairResponse> {
   return apiFetch<IntegrityRepairResponse>("/api/v1/admin/integrity/repair", userId, {
     method: "POST",
+  });
+}
+
+export interface DbTableStat {
+  table_name: string;
+  row_estimate: number;
+  total_bytes: number;
+  size_pretty: string;
+  last_vacuum?: string | null;
+  last_analyze?: string | null;
+}
+
+export interface DbAutomationStatus {
+  running_operation?: string | null;
+  last_maintenance_at?: string | null;
+  last_maintenance_duration_ms?: number | null;
+  last_maintenance_summary?: Record<string, unknown> | null;
+  last_maintenance_error?: string | null;
+  last_backup_at?: string | null;
+  last_backup_file?: string | null;
+  last_backup_size_bytes?: number | null;
+  last_backup_error?: string | null;
+}
+
+export interface DbOverviewResponse {
+  postgres_version: string;
+  database_size_bytes: number;
+  tables: DbTableStat[];
+  qdrant: {
+    collection: string;
+    points_count?: number | null;
+  };
+  backup_dir: string;
+  disk_free_bytes?: number | null;
+  automation: DbAutomationStatus;
+}
+
+export interface DbBackupManifest {
+  db_file: string;
+  qdrant_file?: string | null;
+  db_size_bytes: number;
+  qdrant_size_bytes: number;
+  db_sha256: string;
+  postgres_version: string;
+  qdrant_collection: string;
+  verified: boolean;
+  created_at: string;
+}
+
+export async function getDbOverview(userId: string): Promise<DbOverviewResponse> {
+  return apiFetch<DbOverviewResponse>("/api/v1/admin/db/overview", userId);
+}
+
+export async function runDbMaintenance(
+  userId: string,
+  dryRun = false
+): Promise<{
+  dry_run: boolean;
+  duration_ms: number;
+  preview?: Record<string, number>;
+  summary?: Record<string, unknown>;
+}> {
+  return apiFetch(`/api/v1/admin/db/maintenance/run?dry_run=${dryRun ? "true" : "false"}`, userId, {
+    method: "POST",
+  });
+}
+
+export async function cleanupUnnamedEmpty(userId: string): Promise<{ deleted: number }> {
+  return apiFetch("/api/v1/admin/db/cleanup-unnamed-empty", userId, { method: "POST" });
+}
+
+export async function createDbBackup(userId: string): Promise<{ backup: DbBackupManifest }> {
+  return apiFetch("/api/v1/admin/db/backup", userId, { method: "POST" });
+}
+
+export async function listDbBackups(userId: string): Promise<{ backups: DbBackupManifest[] }> {
+  return apiFetch("/api/v1/admin/db/backups", userId);
+}
+
+export async function deleteDbBackup(userId: string, filename: string): Promise<void> {
+  await apiFetch(`/api/v1/admin/db/backups/${encodeURIComponent(filename)}`, userId, {
+    method: "DELETE",
+  });
+}
+
+export async function restoreDbBackup(
+  userId: string,
+  filename: string,
+  confirm: string
+): Promise<{ restored: boolean; filename: string }> {
+  return apiFetch("/api/v1/admin/db/restore", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename, confirm }),
   });
 }
 

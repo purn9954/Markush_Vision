@@ -121,18 +121,24 @@ pub fn upsert_best_video_track(
             (Some(cb), Some(tb), Some(last)) => {
                 (timestamp_ms - last.timestamp_ms).abs() <= 2000
                     && cosine_similarity(cb, tb) >= 0.72
+                    && sim >= dedup_threshold * 0.5
             }
             _ => false,
         };
         if sim >= dedup_threshold || spatial_match || body_reid_match {
-            track.observations.push(obs);
-            track
-                .top_embeddings
-                .push((candidate.quality_score, candidate.embedding.clone()));
-            track.top_embeddings.sort_by(|a, b| {
-                b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            track.top_embeddings.truncate(3);
+            if track.observations.len() < 500 {
+                track.observations.push(obs);
+            }
+            let min_top_q = track.top_embeddings.last().map(|x| x.0).unwrap_or(0.0);
+            if track.top_embeddings.len() < 3 || candidate.quality_score > min_top_q {
+                track
+                    .top_embeddings
+                    .push((candidate.quality_score, candidate.embedding.clone()));
+                track.top_embeddings.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                track.top_embeddings.truncate(3);
+            }
 
             if candidate.quality_score > track.best_face.quality_score {
                 track.best_face = candidate;
@@ -233,8 +239,21 @@ where
         .arg("pipe:1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| AppError::Video(format!("Failed to invoke ffmpeg: {e}")))?;
+
+    if let Some(mut stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut sbuf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut sbuf).await {
+                if n == 0 {
+                    break;
+                }
+                tracing::debug!("ffmpeg stderr: {}", String::from_utf8_lossy(&sbuf[..n]));
+            }
+        });
+    }
 
     let mut stdout = child
         .stdout
@@ -248,9 +267,12 @@ where
     let mut receiver_alive = true;
 
     loop {
-        let n = stdout
-            .read(&mut chunk)
+        let n = tokio::time::timeout(std::time::Duration::from_secs(300), stdout.read(&mut chunk))
             .await
+            .map_err(|_| {
+                let _ = child.start_kill();
+                AppError::Video("FFmpeg stdout read timeout (300s)".to_string())
+            })?
             .map_err(|e| AppError::Video(format!("FFmpeg stdout read error: {e}")))?;
         if n == 0 {
             break;
@@ -292,9 +314,12 @@ where
         }
     }
 
-    let status = child
-        .wait()
+    let status = tokio::time::timeout(std::time::Duration::from_secs(300), child.wait())
         .await
+        .map_err(|_| {
+            let _ = child.start_kill();
+            AppError::Video("FFmpeg wait timeout (300s)".to_string())
+        })?
         .map_err(|e| AppError::Video(format!("FFmpeg wait error: {e}")))?;
 
     if !status.success() && receiver_alive {

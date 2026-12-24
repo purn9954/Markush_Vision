@@ -1,7 +1,12 @@
-use std::path::Path;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
+
+static VIDEO_JOB_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+
+fn video_job_semaphore() -> &'static Semaphore {
+    VIDEO_JOB_SEMAPHORE.get_or_init(|| Semaphore::new(2))
+}
 
 use crate::api::admin::RuntimeSettings;
 use crate::config::AppConfig;
@@ -62,7 +67,7 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
 
         for face in faces {
             if min_index_quality > 0.0 && face.quality_score < min_index_quality {
-                tracing::debug!(
+                tracing::info!(
                     quality = face.quality_score,
                     min = min_index_quality,
                     "Skipping low-quality face crop during indexing"
@@ -77,6 +82,11 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
             let s = ctx.settings.read().await;
             (s.video_sample_fps, s.video_intra_dedup_threshold)
         };
+
+        let _video_permit = video_job_semaphore()
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(e.into()))?;
 
         let stream_res = process_video_streaming(
             &media_path,
@@ -211,9 +221,13 @@ async fn persist_detected_face(
                 .execute(ctx.pg.pool())
                 .await;
             let _ = ctx.storage.delete_file(&crop_key).await;
+            if let Some(fk) = &saved_frame_key {
+                let _ = ctx.storage.delete_file(fk).await;
+            }
             return Err(e);
         }
 
+        update_person_centroid(ctx, user_id, person.id).await;
         return Ok(());
     };
 
@@ -251,9 +265,17 @@ async fn persist_detected_face(
             .execute(ctx.pg.pool())
             .await;
         let _ = ctx.storage.delete_file(&crop_key).await;
+        if let Some(fk) = &saved_frame_key {
+            let _ = ctx.storage.delete_file(fk).await;
+        }
         return Err(e);
     }
 
+    update_person_centroid(ctx, user_id, person_id).await;
+    Ok(())
+}
+
+async fn update_person_centroid(ctx: &WorkerContext, user_id: Uuid, person_id: Uuid) {
     if let Ok(points) = sqlx::query_as::<_, (Uuid, f32)>(
         "SELECT qdrant_point_id, quality_score FROM faces WHERE user_id = $1 AND person_id = $2",
     )
@@ -267,6 +289,4 @@ async fn persist_detected_face(
             .upsert_person_centroid(user_id, person_id, &points)
             .await;
     }
-
-    Ok(())
 }

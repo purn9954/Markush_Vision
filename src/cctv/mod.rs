@@ -194,7 +194,7 @@ impl CctvManager {
                 "pipe:1",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("Failed to spawn ffmpeg for RTSP: {e}"))?;

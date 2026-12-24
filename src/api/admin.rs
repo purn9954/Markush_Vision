@@ -22,6 +22,12 @@ pub struct RuntimeSettings {
     pub max_upload_size_mb: usize,
     pub crowd_recall_mode: bool,
     pub min_index_quality: f32,
+    #[serde(default = "default_cctv_match_threshold")]
+    pub cctv_match_threshold: f32,
+}
+
+fn default_cctv_match_threshold() -> f32 {
+    0.60
 }
 
 impl From<&AppConfig> for RuntimeSettings {
@@ -37,6 +43,26 @@ impl From<&AppConfig> for RuntimeSettings {
             max_upload_size_mb: cfg.max_upload_size_bytes / (1024 * 1024),
             crowd_recall_mode: false,
             min_index_quality: 0.25,
+            cctv_match_threshold: default_cctv_match_threshold(),
+        }
+    }
+}
+
+impl RuntimeSettings {
+    pub fn load_or_default(cfg: &AppConfig) -> Self {
+        let path = cfg.storage_root.join("runtime_settings.json");
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+                return parsed;
+            }
+        }
+        Self::from(cfg)
+    }
+
+    pub fn save_to_storage(&self, storage_root: &Path) {
+        let path = storage_root.join("runtime_settings.json");
+        if let Ok(json_str) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json_str);
         }
     }
 }
@@ -51,6 +77,7 @@ pub struct UpdateSettingsBody {
     pub video_intra_dedup_threshold: Option<f32>,
     pub crowd_recall_mode: Option<bool>,
     pub min_index_quality: Option<f32>,
+    pub cctv_match_threshold: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +122,11 @@ pub async fn update_settings(
     if let Some(v) = body.min_index_quality {
         settings.min_index_quality = v.clamp(0.0, 0.9);
     }
+    if let Some(v) = body.cctv_match_threshold {
+        settings.cctv_match_threshold = v.clamp(0.2, 0.95);
+    }
+
+    settings.save_to_storage(&state.config.storage_root);
 
     Ok(Json(json!({ "settings": settings.clone() })))
 }
@@ -251,6 +283,20 @@ pub async fn export_data(
 
     let paths = PersistedPathConfig::load_or_default();
     let remote = is_remote_target(&target);
+    if remote {
+        if !target.contains(':') || target.contains("..") {
+            return Err(AppError::BadRequest(
+                "Invalid remote export target (must be user@host:/path without '..')".to_string(),
+            ));
+        }
+    } else if PathBuf::from(&target)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::BadRequest(
+            "Path traversal ('..') is not allowed in export target".to_string(),
+        ));
+    }
 
     // Optional lightweight PostgreSQL summary export
     let pg_summary = if include_migrations {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 interface RescanBannerState {
@@ -15,6 +15,8 @@ export function RescanStatusBanner({ userId }: { userId: string }) {
   const [data, setData] = useState<RescanBannerState | null>(null);
   const [starting, setStarting] = useState(false);
 
+  const idRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (!userId) return;
     let active = true;
@@ -29,7 +31,10 @@ export function RescanStatusBanner({ userId }: { userId: string }) {
         if (active) {
           setData(json);
           if (json.status !== "running" && (json.stale_count ?? 0) === 0) {
-            window.clearInterval(id);
+            if (idRef.current !== null) {
+              window.clearInterval(idRef.current);
+              idRef.current = null;
+            }
           }
         }
       } catch {
@@ -37,10 +42,13 @@ export function RescanStatusBanner({ userId }: { userId: string }) {
       }
     };
     void poll();
-    const id = window.setInterval(() => void poll(), 30000);
+    idRef.current = window.setInterval(() => void poll(), 30000);
     return () => {
       active = false;
-      window.clearInterval(id);
+      if (idRef.current !== null) {
+        window.clearInterval(idRef.current);
+        idRef.current = null;
+      }
     };
   }, [userId]);
 

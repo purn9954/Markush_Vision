@@ -3,6 +3,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
@@ -12,6 +13,7 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::api::admin::RuntimeSettings;
 use crate::db::{PostgresRepo, VectorRepo};
 use crate::ml::{FacePipeline, PipelineOptions};
 
@@ -26,6 +28,7 @@ pub enum AppEvent {
         matched_person: String,
         similarity: f32,
         snapshot_url: String,
+        snapshot_jpeg_b64: String,
         timestamp: DateTime<Utc>,
     },
 }
@@ -56,18 +59,25 @@ pub struct CctvManager {
     pg: PostgresRepo,
     qdrant: VectorRepo,
     ml: Arc<FacePipeline>,
+    settings: Arc<RwLock<RuntimeSettings>>,
     event_tx: broadcast::Sender<AppEvent>,
     tasks: Arc<Mutex<HashMap<Uuid, JoinHandle<()>>>>,
     snapshots: Arc<RwLock<HashMap<Uuid, Vec<u8>>>>,
 }
 
 impl CctvManager {
-    pub fn new(pg: PostgresRepo, qdrant: VectorRepo, ml: Arc<FacePipeline>) -> Self {
-        let (event_tx, _) = broadcast::channel(256);
+    pub fn new(
+        pg: PostgresRepo,
+        qdrant: VectorRepo,
+        ml: Arc<FacePipeline>,
+        settings: Arc<RwLock<RuntimeSettings>>,
+    ) -> Self {
+        let (event_tx, _) = broadcast::channel(1024);
         Self {
             pg,
             qdrant,
             ml,
+            settings,
             event_tx,
             tasks: Arc::new(Mutex::new(HashMap::new())),
             snapshots: Arc::new(RwLock::new(HashMap::new())),
@@ -109,13 +119,27 @@ impl CctvManager {
         for id in to_stop {
             if let Some(handle) = tasks.remove(&id) {
                 handle.abort();
+                self.snapshots.write().await.remove(&id);
                 tracing::info!(camera_id = %id, "Stopped inactive RTSP camera worker");
             }
         }
 
-        // Start newly active cameras
+        let max_cameras: usize = std::env::var("MAX_ACTIVE_CAMERAS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+
+        // Start newly active cameras (capped at max_cameras to prevent CPU saturation)
         for cam in active_cams {
             if tasks.contains_key(&cam.id) {
+                continue;
+            }
+            if tasks.len() >= max_cameras {
+                tracing::warn!(
+                    camera_id = %cam.id,
+                    max_cameras,
+                    "Skipping RTSP camera start: MAX_ACTIVE_CAMERAS limit reached"
+                );
                 continue;
             }
             let mgr = self.clone();
@@ -208,11 +232,13 @@ impl CctvManager {
         let mut chunk = [0u8; 16 * 1024];
         let mut last_processed = Instant::now() - Duration::from_millis(500);
         let mut last_alert_per_person: HashMap<Uuid, Instant> = HashMap::new();
+        let mut cached_watchlist: Option<(Instant, HashSet<Uuid>)> = None;
+        let mut frames_processed: u64 = 0;
 
         loop {
-            let n = stdout
-                .read(&mut chunk)
+            let n = tokio::time::timeout(Duration::from_secs(10), stdout.read(&mut chunk))
                 .await
+                .map_err(|_| "RTSP read timeout (10s)".to_string())?
                 .map_err(|e| format!("RTSP stdout read error: {e}"))?;
             if n == 0 {
                 break;
@@ -231,8 +257,72 @@ impl CctvManager {
                     continue;
                 }
                 last_processed = Instant::now();
+                frames_processed += 1;
 
-                // Offload decoding + SCRFD + ArcFace to blocking thread pool (is_live_mode=true)
+                // Periodically re-check is_active so toggling a camera off stops FFmpeg promptly
+                if frames_processed % 30 == 0 {
+                    let still_active: bool = sqlx::query_scalar(
+                        "SELECT is_active FROM cameras WHERE id = $1",
+                    )
+                    .bind(cam.id)
+                    .fetch_optional(self.pg.pool())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                    if !still_active {
+                        let _ = child.kill().await;
+                        return Ok(());
+                    }
+                }
+
+                // Prune stale cooldown entries every ~30s
+                if frames_processed % 60 == 0 {
+                    last_alert_per_person.retain(|_, t| t.elapsed() < Duration::from_secs(300));
+                }
+
+                // Load watchlist filter with 30s TTL cache
+                let watchlist_ids: HashSet<Uuid> = match &cached_watchlist {
+                    Some((ts, set)) if ts.elapsed() < Duration::from_secs(30) => set.clone(),
+                    _ => {
+                        let fresh: HashSet<Uuid> = if let Some(wl_id) = cam.watchlist_id {
+                            sqlx::query_scalar(
+                                "SELECT person_id FROM watchlist_members WHERE watchlist_id = $1",
+                            )
+                            .bind(wl_id)
+                            .fetch_all(self.pg.pool())
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect()
+                        } else {
+                            sqlx::query_scalar(
+                                r#"
+                                SELECT DISTINCT wm.person_id
+                                FROM watchlist_members wm
+                                JOIN watchlists w ON w.id = wm.watchlist_id
+                                WHERE w.user_id = $1
+                                "#,
+                            )
+                            .bind(cam.user_id)
+                            .fetch_all(self.pg.pool())
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .collect()
+                        };
+                        cached_watchlist = Some((Instant::now(), fresh.clone()));
+                        fresh
+                    }
+                };
+
+                // Require at least one watchlist member before running face matching & alerts
+                if watchlist_ids.is_empty() {
+                    continue;
+                }
+
+                // Offload decoding + SCRFD + AdaFace to blocking thread pool (is_live_mode=true)
+                let frame_for_alert = jpeg_bytes.clone();
                 let ml = Arc::clone(&self.ml);
                 let extracted = tokio::task::spawn_blocking(move || {
                     let img = image::load_from_memory(&jpeg_bytes)
@@ -258,46 +348,20 @@ impl CctvManager {
                     continue;
                 }
 
-                // Load watchlist filter
-                let watchlist_ids: HashSet<Uuid> = if let Some(wl_id) = cam.watchlist_id {
-                    sqlx::query_scalar(
-                        "SELECT person_id FROM watchlist_members WHERE watchlist_id = $1",
-                    )
-                    .bind(wl_id)
-                    .fetch_all(self.pg.pool())
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect()
-                } else {
-                    sqlx::query_scalar(
-                        r#"
-                        SELECT DISTINCT wm.person_id
-                        FROM watchlist_members wm
-                        JOIN watchlists w ON w.id = wm.watchlist_id
-                        WHERE w.user_id = $1
-                        "#,
-                    )
-                    .bind(cam.user_id)
-                    .fetch_all(self.pg.pool())
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect()
-                };
+                let cctv_threshold = self.settings.read().await.cctv_match_threshold;
 
                 for face in faces {
                     let matches = self
                         .qdrant
-                        .search_user_faces(cam.user_id, face.embedding, 10, 0.75)
+                        .search_user_faces(cam.user_id, face.embedding, 10, cctv_threshold)
                         .await
                         .unwrap_or_default();
 
                     for m in matches {
-                        if m.similarity < 0.75 {
+                        if m.similarity < cctv_threshold {
                             continue;
                         }
-                        if !watchlist_ids.is_empty() && !watchlist_ids.contains(&m.person_id) {
+                        if !watchlist_ids.contains(&m.person_id) {
                             continue;
                         }
                         // Cooldown 5s per person per camera so alert feed isn't flooded
@@ -334,6 +398,7 @@ impl CctvManager {
                         .execute(self.pg.pool())
                         .await;
 
+                        let snap_b64 = base64::engine::general_purpose::STANDARD.encode(&frame_for_alert);
                         let _ = self.event_tx.send(AppEvent::CctvAlert {
                             camera_id: cam.id,
                             camera_name: cam.name.clone(),
@@ -341,6 +406,7 @@ impl CctvManager {
                             matched_person: person_name,
                             similarity: m.similarity,
                             snapshot_url: snap_url,
+                            snapshot_jpeg_b64: snap_b64,
                             timestamp: Utc::now(),
                         });
                         break;
@@ -353,7 +419,11 @@ impl CctvManager {
             }
         }
 
-        let _ = child.wait().await;
+        if let Ok(status) = child.wait().await {
+            if !status.success() {
+                return Err(format!("FFmpeg exited with status {:?}", status.code()));
+            }
+        }
         Ok(())
     }
 }

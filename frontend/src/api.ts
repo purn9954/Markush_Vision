@@ -332,7 +332,12 @@ async function apiFetch<T>(path: string, userId: string, init?: RequestInit): Pr
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith("/api/v1/auth/")) {
-      window.dispatchEvent(new CustomEvent("mv:unauthorized"));
+      const now = Date.now();
+      const win = window as unknown as { __mvLastUnauthAt?: number };
+      if (!win.__mvLastUnauthAt || now - win.__mvLastUnauthAt > 1500) {
+        win.__mvLastUnauthAt = now;
+        window.dispatchEvent(new CustomEvent("mv:unauthorized"));
+      }
     }
     throw new Error(data?.error?.message || `HTTP ${res.status}`);
   }
@@ -1106,6 +1111,8 @@ export async function compareFaces1to1(
     personIdB?: string | null;
     personIdsA?: string[];
     personIdsB?: string[];
+    threshold?: number;
+    crowd_mode?: boolean;
   }
 ): Promise<FaceCompareResponse> {
   const form = new FormData();
@@ -1117,6 +1124,8 @@ export async function compareFaces1to1(
   if (opts.personIdB) form.append("person_id_b", opts.personIdB);
   for (const id of opts.personIdsA ?? []) form.append("person_ids_a", id);
   for (const id of opts.personIdsB ?? []) form.append("person_ids_b", id);
+  if (opts.threshold !== undefined) form.append("threshold", String(opts.threshold));
+  if (opts.crowd_mode) form.append("crowd_mode", "true");
   return apiFetch<FaceCompareResponse>("/api/v1/search/compare", userId, {
     method: "POST",
     body: form,

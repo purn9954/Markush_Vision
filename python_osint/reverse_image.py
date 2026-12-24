@@ -69,20 +69,58 @@ class ReverseImageAdapter:
         self.engine = engine
         self.timeout = timeout
 
-    def search(self, image_path: str) -> List[Dict[str, Any]]:
-        # Normalized output schema: {engine, source_url, matched_image_url, page_url, title}
-        return []
+    def search(
+        self,
+        image_path: str,
+        known_hashes: Optional[List[Dict[str, Any]]] = None,
+        max_distance: int = 8,
+    ) -> List[Dict[str, Any]]:
+        """Run local perceptual hash (dHash) matching when engine == 'local_phash'.
+
+        Remote reverse-image engines (yandex, google_lens, search4faces, tineye)
+        are not wired to external scraping APIs and return an empty list.
+        """
+        if self.engine != "local_phash" or not known_hashes:
+            return []
+        from pathlib import Path
+
+        path = Path(image_path)
+        if not path.is_file():
+            return []
+        target_hash = compute_avatar_phash(path.read_bytes())
+        hits: List[Dict[str, Any]] = []
+        for entry in known_hashes:
+            cand_hash = entry.get("phash") or entry.get("avatar_hash")
+            if not cand_hash:
+                continue
+            dist = phash_distance(target_hash, str(cand_hash))
+            if dist <= max_distance:
+                hits.append(
+                    {
+                        "engine": "local_phash",
+                        "source_url": entry.get("source_url", ""),
+                        "matched_image_url": entry.get("matched_image_url", ""),
+                        "page_url": entry.get("page_url", ""),
+                        "title": entry.get("title", "Local pHash Match"),
+                        "distance": dist,
+                    }
+                )
+        hits.sort(key=lambda h: h["distance"])
+        return hits
 
 
 def run_reverse_image_search(
     image_path: str,
     engines: Optional[List[str]] = None,
+    known_hashes: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    target_engines = engines or ["yandex", "google_lens", "search4faces", "tineye"]
+    target_engines = engines or ["local_phash"]
     adapters = [ReverseImageAdapter(e) for e in target_engines]
     results: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(4, len(adapters))) as pool:
-        for batch in pool.map(lambda a: a.search(image_path), adapters):
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(adapters)))) as pool:
+        for batch in pool.map(
+            lambda a: a.search(image_path, known_hashes=known_hashes), adapters
+        ):
             results.extend(batch)
     return results
 

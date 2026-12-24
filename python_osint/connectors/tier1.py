@@ -242,6 +242,7 @@ class SearXNGConnector(BaseConnector):
                 "title": f"SearXNG (unconfigured): {query}",
                 "description": "Set OSINT_SEARXNG_URL to enable self-hosted SearXNG queries.",
                 "collection_method": "official_api",
+                "metadata": {"status": "unconfigured"},
             }
         data = _fetch_json(f"{base}/search?q={quote(query)}&format=json")
         results = data.get("results") or []

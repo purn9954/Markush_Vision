@@ -70,9 +70,21 @@ async def _run_maigret_async(username: str, top_sites: int = 300) -> List[Dict[s
 
 
 def run_maigret(username: str, top_sites: int = 300) -> List[Dict[str, Any]]:
-    """Run Maigret async search if installed."""
+    """Run Maigret async search if installed, safe from both sync and async contexts."""
     try:
-        return asyncio.run(_run_maigret_async(username, top_sites=top_sites))
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+
+        if not in_running_loop:
+            return asyncio.run(_run_maigret_async(username, top_sites=top_sites))
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            return ex.submit(asyncio.run, _run_maigret_async(username, top_sites=top_sites)).result(timeout=20)
     except Exception:
         return []
 

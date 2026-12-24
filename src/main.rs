@@ -63,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.min_face_size_px,
     )?);
 
-    let settings = Arc::new(RwLock::new(RuntimeSettings::from(&cfg)));
+    let settings = Arc::new(RwLock::new(RuntimeSettings::load_or_default(&cfg)));
 
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--import-actors") {
@@ -93,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
                     pg.clone(),
                     qdrant.clone(),
                     Arc::clone(&ml),
+                    Arc::clone(&settings),
                 )),
             })
         } else {
@@ -194,6 +195,7 @@ async fn main() -> anyhow::Result<()> {
         pg.clone(),
         qdrant.clone(),
         Arc::clone(&ml),
+        Arc::clone(&settings),
     ));
     cctv_mgr.sync_active_cameras().await;
 
@@ -214,7 +216,11 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Backend API listening on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router).await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

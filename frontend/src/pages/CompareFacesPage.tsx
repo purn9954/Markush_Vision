@@ -138,6 +138,8 @@ export function CompareFacesPage({ userId }: Props) {
   // Clipboard Ctrl+V Paste Support
   const pasteTargetRef = useRef(pasteTarget);
   pasteTargetRef.current = pasteTarget;
+  const addFilesRef = useRef(addFilesToSide);
+  addFilesRef.current = addFilesToSide;
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
@@ -160,7 +162,7 @@ export function CompareFacesPage({ userId }: Props) {
       }
       if (pastedFiles.length > 0) {
         e.preventDefault();
-        addFilesToSide(target, pastedFiles);
+        addFilesRef.current(target, pastedFiles);
         notify(`Pasted ${pastedFiles.length} image(s) into Subject ${target}.`, "ok");
       }
     };
@@ -293,17 +295,19 @@ export function CompareFacesPage({ userId }: Props) {
         const offsetMapB: Record<number, number> = {};
 
         let processedB = 0;
+        let nextIdxA = 0;
+        let nextIdxB = 0;
         for (let ai = 0; ai < chunksA.length; ai += 1) {
+          const photoA = filesA[ai * chunkSizeA] ?? filesA[0];
+          const photoB = filesB[0];
+          setCompareScanPreview({
+            previewUrl: photoA?.preview ?? null,
+            secondaryPreviewUrl: photoB?.preview ?? null,
+            filename: `${photoA?.file.name ?? "Profile A"} vs ${photoB?.file.name ?? "Profile B"}`,
+            index: Math.min(rawFilesA.length + rawFilesB.length, ai * chunkSizeA + processedB + 1),
+            total: rawFilesA.length + rawFilesB.length,
+          });
           for (let bi = 0; bi < chunksB.length; bi += 1) {
-            const photoA = filesA[ai * chunkSizeA] ?? filesA[0];
-            const photoB = filesB[bi * chunkSizeB] ?? filesB[0];
-            setCompareScanPreview({
-              previewUrl: photoA?.preview ?? null,
-              secondaryPreviewUrl: photoB?.preview ?? null,
-              filename: `${photoA?.file.name ?? "Profile A"} vs ${photoB?.file.name ?? "Profile B"}`,
-              index: Math.min(rawFilesA.length + rawFilesB.length, ai * chunkSizeA + processedB + 1),
-              total: rawFilesA.length + rawFilesB.length,
-            });
             try {
               const part = await compareFaces1to1(userId, {
                 filesA: chunksA[ai],
@@ -314,24 +318,28 @@ export function CompareFacesPage({ userId }: Props) {
               processedB += chunksB[bi].length;
               threshold = part.threshold;
               if (offsetMapA[ai] === undefined) {
-                offsetMapA[ai] = mergedA.length;
+                const baseA = nextIdxA;
+                offsetMapA[ai] = baseA;
                 for (const fa of part.faces_a) {
                   mergedA.push({
                     ...fa,
-                    index: offsetMapA[ai] + fa.index,
+                    index: baseA + fa.index,
                     source_index: fa.source_kind === "file" ? ai * chunkSizeA + (fa.source_index ?? 0) : fa.source_index,
                   });
                 }
+                nextIdxA = baseA + part.faces_a.length;
               }
               if (offsetMapB[bi] === undefined) {
-                offsetMapB[bi] = mergedB.length;
+                const baseB = nextIdxB;
+                offsetMapB[bi] = baseB;
                 for (const fb of part.faces_b) {
                   mergedB.push({
                     ...fb,
-                    index: offsetMapB[bi] + fb.index,
+                    index: baseB + fb.index,
                     source_index: fb.source_kind === "file" ? bi * chunkSizeB + (fb.source_index ?? 0) : fb.source_index,
                   });
                 }
+                nextIdxB = baseB + part.faces_b.length;
               }
               for (const pr of part.pairs) {
                 mergedPairs.push({

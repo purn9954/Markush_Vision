@@ -111,14 +111,23 @@ export function RelationshipGraph({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const width = 680;
+    const width = canvas.clientWidth || 680;
     const height = 320;
     canvas.width = width;
     canvas.height = height;
 
-    const simNodes: SimNode[] = graphNodes.map((n, idx) => {
+    const styles = getComputedStyle(canvas);
+    const surfaceBg = styles.getPropertyValue("--surface").trim() || "#111827";
+    const surfaceAltBg = styles.getPropertyValue("--surface-alt").trim() || "#0D131F";
+    const inkColor = styles.getPropertyValue("--ink").trim() || "#E5E7EB";
+    const mutedColor = styles.getPropertyValue("--muted").trim() || "#9CA3AF";
+    const linkColor = styles.getPropertyValue("--link").trim() || "#60A5FA";
+    const borderStrong = styles.getPropertyValue("--border-strong").trim() || "#374151";
+
+    const visibleNodes = graphNodes.slice(0, 150);
+    const simNodes: SimNode[] = visibleNodes.map((n, idx) => {
       const isCenter = idx === 0;
-      const angle = (idx / Math.max(1, graphNodes.length - 1)) * Math.PI * 2;
+      const angle = (idx / Math.max(1, visibleNodes.length - 1)) * Math.PI * 2;
       const r = isCenter ? 0 : 115 + (idx % 2) * 30;
       const node: SimNode = {
         id: n.id,
@@ -236,12 +245,12 @@ export function RelationshipGraph({
         // Weight badge
         const mx = (src.x + dst.x) / 2;
         const my = (src.y + dst.y) / 2;
-        ctx.fillStyle = "#0d1117";
+        ctx.fillStyle = surfaceAltBg;
         ctx.fillRect(mx - 12, my - 8, 24, 15);
-        ctx.strokeStyle = "#30363d";
+        ctx.strokeStyle = borderStrong;
         ctx.lineWidth = 1;
         ctx.strokeRect(mx - 12, my - 8, 24, 15);
-        ctx.fillStyle = "#8b949e";
+        ctx.fillStyle = mutedColor;
         ctx.font = "10px monospace";
         ctx.textAlign = "center";
         ctx.fillText(`${link.weight}x`, mx, my + 3);
@@ -255,24 +264,24 @@ export function RelationshipGraph({
         ctx.save();
         ctx.beginPath();
         ctx.arc(n.x, n.y, r, 0, Math.PI * 2);
-        ctx.fillStyle = n.isCenter ? "#1f6feb" : "#161b22";
+        ctx.fillStyle = n.isCenter ? linkColor : surfaceBg;
         ctx.fill();
         ctx.lineWidth = isHovered ? 3 : 2;
-        ctx.strokeStyle = n.isCenter ? "#58a6ff" : isHovered ? "#3fb950" : "#388bfd";
+        ctx.strokeStyle = n.isCenter ? linkColor : isHovered ? "#34D399" : borderStrong;
         ctx.stroke();
         ctx.clip();
 
         if (n.img) {
           ctx.drawImage(n.img, n.x - r, n.y - r, r * 2, r * 2);
         } else {
-          ctx.fillStyle = "#e6edf3";
+          ctx.fillStyle = inkColor;
           ctx.font = "bold 11px sans-serif";
           ctx.textAlign = "center";
           ctx.fillText((n.name || "?").slice(0, 2).toUpperCase(), n.x, n.y + 4);
         }
         ctx.restore();
 
-        ctx.fillStyle = isHovered ? "#ffffff" : "#c9d1d9";
+        ctx.fillStyle = isHovered ? inkColor : mutedColor;
         ctx.font = n.isCenter ? "bold 11px sans-serif" : "10px sans-serif";
         ctx.textAlign = "center";
         ctx.fillText(n.name.slice(0, 20), n.x, n.y + r + 13);

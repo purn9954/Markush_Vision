@@ -12,7 +12,7 @@ use crate::api::{resolve_user, AppState};
 use crate::error::{AppError, AppResult};
 use crate::osint::{
     compute_content_hash, detect_platform_from_url, run_python_collector, run_python_live_search,
-    validate_public_url, CollectionTask,
+    validate_public_url_dns, CollectionTask,
 };
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -250,7 +250,9 @@ pub async fn add_source(
         return Err(AppError::NotFound("OSINT investigation not found".to_string()));
     }
 
-    let validated_url = validate_public_url(&req.source_url).map_err(AppError::BadRequest)?;
+    let validated_url = validate_public_url_dns(&req.source_url)
+        .await
+        .map_err(AppError::BadRequest)?;
     let platform = req
         .platform
         .as_deref()

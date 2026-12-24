@@ -14,9 +14,18 @@ interface EmbeddedJpeg {
 }
 
 async function fetchImageAsJpeg(url: string, maxDim = 320): Promise<EmbeddedJpeg | null> {
+  let objectUrl: string | null = null;
+  try {
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    objectUrl = URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+
   return new Promise((resolve) => {
     const img = new Image();
-    img.crossOrigin = "anonymous";
     img.onload = () => {
       try {
         const origW = img.naturalWidth || 1;
@@ -49,10 +58,15 @@ async function fetchImageAsJpeg(url: string, maxDim = 320): Promise<EmbeddedJpeg
         resolve({ bytes, width: w, height: h });
       } catch {
         resolve(null);
+      } finally {
+        if (objectUrl) URL.revokeObjectURL(objectUrl);
       }
     };
-    img.onerror = () => resolve(null);
-    img.src = url;
+    img.onerror = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resolve(null);
+    };
+    img.src = objectUrl!;
   });
 }
 

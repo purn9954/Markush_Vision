@@ -6,15 +6,19 @@ use crate::error::AppResult;
 
 pub async fn health(State(state): State<AppState>) -> Json<Value> {
     let pg_ok = state.pg.health_check().await.is_ok();
-    let qdrant_ok = tokio::net::TcpStream::connect(
-        state
-            .config
-            .qdrant_url
-            .trim_start_matches("http://")
-            .trim_start_matches("https://"),
+    let qdrant_ok = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tokio::net::TcpStream::connect(
+            state
+                .config
+                .qdrant_url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://"),
+        ),
     )
     .await
-    .is_ok();
+    .map(|res| res.is_ok())
+    .unwrap_or(false);
 
     let storage_root = state.config.storage_root.clone();
     let storage_writable = tokio::task::spawn_blocking(move || {

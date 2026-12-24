@@ -33,8 +33,11 @@ def verify_candidate_signals(
 
     seed_bio = (seed.get("bio") or "").lower()
     cand_bio = (candidate.get("bio") or candidate.get("description") or "").lower()
-    seed_tokens = {w for w in seed_bio.split() if len(w) > 4}
-    overlaps = [tok for tok in seed_tokens if tok in cand_bio]
+    strip_chars = ".,;:!?()[]{}\"'`~@#%^&*-_+=|/<>\\"
+    seed_tokens = {w.strip(strip_chars) for w in seed_bio.split()}
+    seed_tokens = {w for w in seed_tokens if len(w) > 4}
+    cand_tokens = {w.strip(strip_chars) for w in cand_bio.split()}
+    overlaps = seed_tokens & cand_tokens
     if len(overlaps) >= 2:
         signals_matched.append("bio_overlap")
         score += SIGNAL_WEIGHTS["bio_overlap"]
@@ -60,7 +63,7 @@ def verify_candidate_signals(
     if score >= confidence_threshold:
         status = "confirmed"
         confidence = "high"
-    elif score == 2:
+    elif score >= 2:
         status = "pending"
         confidence = "medium"
     else:

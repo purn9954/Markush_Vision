@@ -264,7 +264,17 @@ pub async fn remove_watchlist_member(
     headers: HeaderMap,
     Path((watchlist_id, person_id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
-    let _user_id = resolve_user(&headers, &state.pg).await?;
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let owns: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM watchlists WHERE id = $1 AND user_id = $2",
+    )
+    .bind(watchlist_id)
+    .bind(user_id)
+    .fetch_optional(state.pg.pool())
+    .await?;
+    if owns.is_none() {
+        return Err(AppError::NotFound("Watchlist not found".to_string()));
+    }
     sqlx::query("DELETE FROM watchlist_members WHERE watchlist_id = $1 AND person_id = $2")
         .bind(watchlist_id)
         .bind(person_id)

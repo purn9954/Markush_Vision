@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from python_osint.connectors import CONNECTOR_REGISTRY
+from python_osint.models import make_normalized_record
 
 
 def main() -> int:
@@ -26,7 +27,24 @@ def main() -> int:
     connector = CONNECTOR_REGISTRY.get(platform, CONNECTOR_REGISTRY["website"])
     auth_status = connector.check_permissions(mode, source_url)
     if auth_status == "denied":
-        print("[]")
+        print(
+            json.dumps(
+                [
+                    make_normalized_record(
+                        investigation_id=investigation_id,
+                        platform=platform,
+                        source_type="denied",
+                        source_url=source_url,
+                        username=username,
+                        title=f"Access denied: {platform}",
+                        description="URL validation failed or requires authorization",
+                        collection_method="policy_gate",
+                        authorization_status="denied",
+                        metadata={"status": "denied"},
+                    )
+                ]
+            )
+        )
         return 0
 
     try:

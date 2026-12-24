@@ -11,10 +11,23 @@
 
   --accent: #2563EB;
   --accent-hover: #1D4ED8;
+  --accent-soft: rgba(37, 99, 235, 0.14);
+  --accent-bright: #60A5FA;
+  --accent-border: rgba(37, 99, 235, 0.45);
   --link: #60A5FA;
   --ok: #34D399;
   --warn: #FBBF24;
   --danger: #F87171;
+  --err: #F87171;
+  --violet: #8B7CFF;
+
+  --bg-elevated: var(--surface);
+  --surface-2: var(--surface-alt);
+  --surface-3: #232B38;
+  --surface-solid: var(--surface);
+  --text: var(--ink);
+  --border-hairline: #1F2937;
+  --border-emphasis: #4B5563;
 
   --font-serif: "Source Serif 4", Georgia, serif;
   --font-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -41,6 +54,19 @@
 
 .archive-scope .mono {
   font-family: var(--font-mono);
+}
+
+.archive-scope .tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--muted);
 }
 
 .archive-scope a {

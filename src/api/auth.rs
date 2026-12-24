@@ -231,14 +231,19 @@ async fn clear_auth_failures(pg: &PostgresRepo, key: &str) {
         .await;
 }
 
-fn rate_key_from_headers(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("local").trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "local".to_string())
+fn rate_key_from_connect(addr: &std::net::SocketAddr, headers: &HeaderMap) -> String {
+    if addr.ip().is_loopback() {
+        if let Some(forwarded) = headers
+            .get("x-real-ip")
+            .or_else(|| headers.get("x-forwarded-for"))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.split(',').next().unwrap_or("").trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return forwarded;
+        }
+    }
+    addr.ip().to_string()
 }
 
 async fn load_auth_config(pg: &PostgresRepo) -> AppResult<AuthConfigRow> {
@@ -322,10 +327,11 @@ pub struct PasswordLoginBody {
 /// POST /api/v1/auth/login-password (Public)
 pub async fn login_password(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<PasswordLoginBody>,
 ) -> AppResult<Response> {
-    let rkey = rate_key_from_headers(&headers);
+    let rkey = rate_key_from_connect(&addr, &headers);
     check_rate_limit(&state.pg, &rkey).await?;
 
     let cfg = load_auth_config(&state.pg).await?;
@@ -421,10 +427,11 @@ pub async fn issue_face_challenge(State(state): State<AppState>) -> AppResult<Js
 /// Verifies Admin Face across 2+ live webcam frames with liveness motion check + high similarity (>= 0.60).
 pub async fn login_face(
     State(state): State<AppState>,
+    axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> AppResult<Response> {
-    let rkey = rate_key_from_headers(&headers);
+    let rkey = rate_key_from_connect(&addr, &headers);
     check_rate_limit(&state.pg, &rkey).await?;
 
     let cfg = load_auth_config(&state.pg).await?;

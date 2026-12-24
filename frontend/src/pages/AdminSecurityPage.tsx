@@ -55,18 +55,32 @@ export function AdminSecurityPage({ userId, onConfigUpdated }: Props) {
   const [staleCount, setStaleCount] = useState<number>(0);
 
   useEffect(() => {
-    fetch("/api/v1/system/info", { credentials: "include" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d?.embedder_model) setEmbedderModel(d.embedder_model);
-      })
-      .catch(() => {});
-    fetch("/api/v1/admin/rescan-qdrant/status", { credentials: "include" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (typeof d?.stale_count === "number") setStaleCount(d.stale_count);
-      })
-      .catch(() => {});
+    let active = true;
+    const load = async () => {
+      try {
+        const [sysRes, rescanRes] = await Promise.all([
+          fetch("/api/v1/system/info", { credentials: "include" }),
+          fetch("/api/v1/admin/rescan-qdrant/status", { credentials: "include" }),
+        ]);
+        if (!active) return;
+        if (sysRes.ok) {
+          const d = await sysRes.json();
+          if (active && d?.embedder_model) setEmbedderModel(d.embedder_model);
+        }
+        if (rescanRes.ok) {
+          const d = await rescanRes.json();
+          if (active && typeof d?.stale_count === "number") setStaleCount(d.stale_count);
+        }
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 30000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, []);
 
   // Camera Enrollment State

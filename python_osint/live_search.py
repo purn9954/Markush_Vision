@@ -62,7 +62,7 @@ LIVE_URL_TEMPLATES = {
 
 def _is_non_empty_item(item: Dict[str, Any], platform: str = "") -> bool:
     meta = item.get("metadata") or {}
-    if meta.get("status") in ("not_found", "error") or meta.get("error"):
+    if meta.get("status") in ("not_found", "error", "unconfigured") or meta.get("error"):
         return False
     url = (item.get("source_url") or "").lower()
     desc = item.get("description") or ""
@@ -85,6 +85,8 @@ def _query_one(platform: str, url_tpl: str, query: str) -> List[Dict[str, Any]]:
     if not conn:
         return []
     url = url_tpl.format(q=query.strip().replace(" ", ""))
+    if conn.check_permissions("public_osint", url) == "denied":
+        return []
     try:
         items = conn.collect_content(url, username=query.strip())
         return [
@@ -113,7 +115,8 @@ def run_live_search(query: str) -> List[Dict[str, Any]]:
     q = query.strip()
     target_type = detect_target_type(q)
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    pool = ThreadPoolExecutor(max_workers=16)
+    try:
         futures = []
 
         if target_type == "email":
@@ -137,7 +140,7 @@ def run_live_search(query: str) -> List[Dict[str, Any]]:
             if "github.com" in q or "gitlab.com" in q:
                 futures.append(pool.submit(run_trufflehog, q))
         else:
-            candidates = generate_from_query(q, limit=8) or [q]
+            candidates = generate_from_query(q, limit=5) or [q]
             targets = [
                 (p, LIVE_URL_TEMPLATES[p], cand)
                 for p, conn in CONNECTOR_REGISTRY.items()
@@ -159,6 +162,8 @@ def run_live_search(query: str) -> List[Dict[str, Any]]:
                     pass
         except TimeoutError:
             pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     return score_and_rank_results(results)
 

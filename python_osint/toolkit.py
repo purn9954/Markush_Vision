@@ -65,8 +65,12 @@ def _has_bin_or_mod(bin_name: str, mod_name: str | None = None) -> bool:
     return False
 
 
-def check_toolkit_status() -> Dict[str, bool]:
-    """Return availability status for every tool in the OSINT toolkit."""
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _cached_toolkit_status() -> Dict[str, bool]:
+    """Return cached availability status for every tool in the OSINT toolkit."""
     return {
         "permutator": True,
         "sherlock": _has_bin_or_mod("sherlock", "sherlock_project"),
@@ -88,6 +92,11 @@ def check_toolkit_status() -> Dict[str, bool]:
         "exiftool": _has_bin_or_mod("exiftool"),
         "recon-ng": _has_bin_or_mod("recon-ng"),
     }
+
+
+def check_toolkit_status() -> Dict[str, bool]:
+    """Return availability status for every tool in the OSINT toolkit."""
+    return dict(_cached_toolkit_status())
 
 
 def _rec(
@@ -114,6 +123,9 @@ def _rec(
 
 
 def run_holehe(email: str, timeout: int = 25) -> List[Dict[str, Any]]:
+    email = email.strip()
+    if not _EMAIL_RE.match(email):
+        return []
     bin_path = shutil.which("holehe")
     if not bin_path and importlib.util.find_spec("holehe") is None:
         return []

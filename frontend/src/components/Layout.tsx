@@ -61,12 +61,21 @@ export function Layout({ userId, onUserIdChange, adminName, onLogout }: LayoutPr
   const [sysInfo, setSysInfo] = useState<{ embedder_model?: string; match_threshold?: number } | null>(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/system/info`, { credentials: "include" })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d) setSysInfo(d);
-      })
-      .catch(() => {});
+    let active = true;
+    const loadSysInfo = () => {
+      fetch(`${API_BASE}/system/info`, { credentials: "include" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (active && d) setSysInfo(d);
+        })
+        .catch(() => {});
+    };
+    loadSysInfo();
+    const timer = window.setInterval(loadSysInfo, 60000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -346,7 +355,7 @@ export function Layout({ userId, onUserIdChange, adminName, onLogout }: LayoutPr
                 id="uid"
                 aria-label="Tenant ID"
                 value={userId}
-                onChange={(e) => onUserIdChange(e.target.value)}
+                onChange={(e) => onUserIdChange(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ""))}
                 placeholder="user_1"
               />
             </div>

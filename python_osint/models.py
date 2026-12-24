@@ -21,13 +21,17 @@ def compute_match_score(
     import math
 
     q_terms = [t for t in (query or "").lower().split() if t]
-    text = f"{title or ''} {body or ''}".lower()
+    text = f"{title or ''} {body or ''}".lower()[:5000]
     if q_terms:
         hits = sum(1 for t in q_terms if t in text)
         text_match = hits / len(q_terms)
     else:
         text_match = 0.5
-    eng_score = min(1.0, math.log10(max(0, engagement) + 1) / 4.0)
+    try:
+        eng = int(engagement or 0)
+    except (TypeError, ValueError):
+        eng = 0
+    eng_score = min(1.0, math.log10(max(0, eng) + 1) / 4.0)
     return round(0.5 * text_match + 0.3 * recency_score + 0.2 * eng_score, 4)
 
 

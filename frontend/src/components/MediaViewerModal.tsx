@@ -38,6 +38,7 @@ export function MediaViewerModal({
   onClose,
 }: MediaViewerModalProps) {
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
+  const [imgError, setImgError] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
@@ -58,6 +59,7 @@ export function MediaViewerModal({
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setDims(null);
+    setImgError(false);
     setVideoMode(mediaType === "video" && framePath ? "frame" : "video");
   }, [mediaId, mediaType, framePath, bbox?.[0], frameTimestampMs]);
 
@@ -228,7 +230,7 @@ export function MediaViewerModal({
             justifyContent: "center",
             alignItems: "center",
             borderRadius: 12,
-            background: "#060910",
+            background: "var(--surface-alt, #0D131F)",
             minHeight: 260,
             maxHeight: "74vh",
             cursor: isShowingImage && zoom > 1 ? (dragging ? "grabbing" : "grab") : "default",
@@ -258,21 +260,35 @@ export function MediaViewerModal({
                 transition: dragging ? "none" : "transform 0.12s ease-out",
               }}
             >
-              <img
-                src={imageSrc}
-                alt={filename ?? "Original media"}
-                draggable={false}
-                style={{ maxHeight: "72vh", maxWidth: "100%", borderRadius: 8, userSelect: "none" }}
-                onLoad={(e) =>
-                  setDims({
-                    w: e.currentTarget.naturalWidth,
-                    h: e.currentTarget.naturalHeight,
-                  })
-                }
-                onError={(e) => {
-                  e.currentTarget.alt = "Image failed to load (404 or unreadable)";
-                }}
-              />
+              {imgError ? (
+                <div
+                  style={{
+                    padding: "36px 24px",
+                    textAlign: "center",
+                    color: "var(--muted)",
+                    fontSize: "0.86rem",
+                  }}
+                >
+                  Image unavailable (404 or unreadable)
+                </div>
+              ) : (
+                <img
+                  src={imageSrc}
+                  alt={filename ?? "Original media"}
+                  draggable={false}
+                  style={{ maxHeight: "72vh", maxWidth: "100%", borderRadius: 8, userSelect: "none" }}
+                  onLoad={(e) => {
+                    setImgError(false);
+                    setDims({
+                      w: e.currentTarget.naturalWidth,
+                      h: e.currentTarget.naturalHeight,
+                    });
+                  }}
+                  onError={() => {
+                    setImgError(true);
+                  }}
+                />
+              )}
               {dims && bbox && (
                 <div
                   className="bbox-rect active"

@@ -50,16 +50,21 @@ pub fn validate_public_url(raw: &str) -> Result<String, String> {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or("");
-    let host_port = without_scheme.split('/').next().unwrap_or("");
-    let host = host_port
-        .split('@')
-        .last()
-        .unwrap_or("")
-        .split(':')
+    let host_port = without_scheme
+        .split(&['/', '?', '#'][..])
         .next()
-        .unwrap_or("")
-        .trim_matches(['[', ']'])
-        .to_lowercase();
+        .unwrap_or("");
+    let authority = host_port.rsplit('@').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .to_lowercase()
+    } else {
+        authority.split(':').next().unwrap_or("").to_lowercase()
+    };
 
     if host.is_empty() {
         return Err("Missing host in URL".to_string());
@@ -83,6 +88,41 @@ pub fn validate_public_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validates a URL and performs DNS resolution to block DNS-rebinding SSRF targets.
+pub async fn validate_public_url_dns(raw: &str) -> Result<String, String> {
+    let validated = validate_public_url(raw)?;
+    let without_scheme = validated.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let host_port = without_scheme.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    let authority = host_port.rsplit('@').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+
+    if host.parse::<IpAddr>().is_err() {
+        let addrs = tokio::net::lookup_host(format!("{host}:80"))
+            .await
+            .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
+        let mut resolved_any = false;
+        for sa in addrs {
+            resolved_any = true;
+            if is_private_or_reserved_ip(sa.ip()) {
+                return Err(format!("Blocked host resolving to private/reserved IP: {host} -> {}", sa.ip()));
+            }
+        }
+        if !resolved_any {
+            return Err(format!("DNS resolution returned no addresses for {host}"));
+        }
+    }
+
+    Ok(validated)
+}
+
 fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -91,9 +131,19 @@ fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64 // CGNAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
         }
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6
+                    .to_ipv4_mapped()
+                    .map(|v4| is_private_or_reserved_ip(IpAddr::V4(v4)))
+                    .unwrap_or(false)
+                || (v6.segments()[0] & 0xffc0) == 0xfec0
+        }
     }
 }
 
@@ -198,6 +248,7 @@ pub async fn run_python_collector(task: &CollectionTask) -> Result<Vec<Normalize
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Failed to spawn Python collector ({python_bin}): {e}"))?;
 
@@ -206,7 +257,13 @@ pub async fn run_python_collector(task: &CollectionTask) -> Result<Vec<Normalize
         stdin.write_all(&payload).await.map_err(|e| e.to_string())?;
     }
 
-    let output = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| "Python collector timed out after 60s".to_string())?
+    .map_err(|e| e.to_string())?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Python collector exited with {}: {}", output.status, err));
@@ -229,6 +286,7 @@ pub async fn run_python_live_search(query: &str) -> Result<Vec<NormalizedRecord>
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("Failed to spawn Python live search ({python_bin}): {e}"))?;
 
@@ -238,7 +296,13 @@ pub async fn run_python_live_search(query: &str) -> Result<Vec<NormalizedRecord>
         stdin.write_all(&payload).await.map_err(|e| e.to_string())?;
     }
 
-    let output = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| "Python live search timed out after 60s".to_string())?
+    .map_err(|e| e.to_string())?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(format!("Python live search exited with {}: {}", output.status, err));
@@ -260,6 +324,9 @@ mod tests {
         assert!(validate_public_url("http://10.0.0.1/internal").is_err());
         assert!(validate_public_url("http://192.168.1.1").is_err());
         assert!(validate_public_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_public_url("http://[::1]/admin").is_err());
+        assert!(validate_public_url("http://[::ffff:127.0.0.1]/secret").is_err());
+        assert!(validate_public_url("http://[::ffff:169.254.169.254]/latest/meta-data/").is_err());
         assert!(validate_public_url("file:///etc/passwd").is_err());
         assert!(validate_public_url("https://github.com/rust-lang").is_ok());
     }

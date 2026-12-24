@@ -93,7 +93,17 @@ export function recordSearchHistory(
     topNames: topNames.slice(0, 4),
   };
   const next = [entry, ...existing].slice(0, 50);
-  localStorage.setItem(searchKey(userId), JSON.stringify(next));
+  try {
+    localStorage.setItem(searchKey(userId), JSON.stringify(next));
+  } catch {
+    try {
+      const trimmed = next.slice(0, 15);
+      localStorage.setItem(searchKey(userId), JSON.stringify(trimmed));
+      return trimmed;
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
   return next;
 }
 

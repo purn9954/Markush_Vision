@@ -136,13 +136,20 @@ face/
 
 ---
 
-## About Me
+## Team Member
 
-**Purn Vadodariya** *(He/Him)*  
+### **Purn Vadodariya** *(He/Him)*
 **Systems Architect & Backend Design Engineer**
 
 - **Email:** [purn872008@gmail.com](mailto:purn872008@gmail.com)
 - **LinkedIn:** [www.linkedin.com/in/purn-vadodariya](https://www.linkedin.com/in/purn-vadodariya)
+
+**Key Contributions & Work:**
+- **Systems Architecture & Rust Backend:** Designed and built the `Axum` + `Tokio` API server, `FOR UPDATE SKIP LOCKED` background job pool, session/multi-frame face authentication (`src/api/auth.rs`), and Nginx HTTPS LAN deployment.
+- **Deep Learning & Computer Vision Pipeline:** Architected the ONNX Runtime (`ort`) pipeline combining parallel `SCRFD-10GF` (`det_10g.onnx`) + `YOLOv8-N` (`yolov8n.onnx`), 5-point Umeyama alignment, Laplacian blur quality gates, `GFPGAN` (`gfpgan.onnx`) restoration with identity-drift checks, and `AdaFace` (`adaface.onnx`, Flip-TTA) embeddings.
+- **Vector Search & Database Engineering:** Engineered PostgreSQL (`001..017` migrations) + PgBouncer + Qdrant HNSW (Int8 quantization, quality-weighted person centroids, `model_version` tracking, and 4× parallel Qdrant rescan).
+- **Video & Live RTSP Surveillance:** Built in-memory FFmpeg `image2pipe` MJPEG streaming, IoU/cosine sharpest-frame track selection (`src/video/`), and 2 FPS RTSP CCTV monitoring with `/api/v1/ws` WebSocket alerts (`src/cctv/`).
+- **OSINT, Datasets & Evaluation:** Built the 19-tool `python_osint/` suite (`permutator.py`, multi-engine search, EXIF/reverse-image, SSRF-safe URL validation), refined/imported curated investigation datasets, and ran `11,500`-pair FMR/FNMR benchmarking (`scripts/evaluate_fmr_fnmr.py`).
 
 ---
 

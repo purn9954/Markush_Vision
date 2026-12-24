@@ -3,86 +3,171 @@ use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::error::{AppError, AppResult};
 use crate::ml::quality::unsharp_mask_mild;
 
-/// ArcFace ResNet-50 / ResNet-100 (`w600k_r50.onnx` or `glintr100.onnx`) deep metric learning embedder.
-/// Produces an L2-normalized 512-dimensional face vector.
+/// ArcFace / AdaFace (`w600k_r50.onnx`, `glintr100.onnx`, or `adaface*.onnx`) deep metric learning embedder.
+/// Supports batched `[B, 3, 112, 112]` inference, multi-session pooling, RGB/BGR channel order, and TTA.
 pub struct ArcFaceEmbedder {
-    session: Mutex<Session>,
+    sessions: Vec<Mutex<Session>>,
+    next_idx: AtomicUsize,
+    use_bgr: bool,
 }
 
 impl ArcFaceEmbedder {
     pub fn load(env: &Environment, model_path: &Path) -> AppResult<Self> {
-        let session = Session::builder(env)
-            .map_err(|e| AppError::Ml(format!("ORT session builder error: {e}")))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| AppError::Ml(format!("ORT optimization error: {e}")))?
-            .with_intra_threads(4)
-            .map_err(|e| AppError::Ml(format!("ORT threads error: {e}")))?
-            .commit_from_file(model_path)
-            .map_err(|e| AppError::Ml(format!("Failed to load ArcFace model {:?}: {e}", model_path)))?;
+        let pool_size = 4usize;
+        let mut sessions = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let session = Session::builder(env)
+                .map_err(|e| AppError::Ml(format!("ORT session builder error: {e}")))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| AppError::Ml(format!("ORT optimization error: {e}")))?
+                .with_intra_threads(2)
+                .map_err(|e| AppError::Ml(format!("ORT threads error: {e}")))?
+                .commit_from_file(model_path)
+                .map_err(|e| {
+                    AppError::Ml(format!("Failed to load embedder model {:?}: {e}", model_path))
+                })?;
+            sessions.push(Mutex::new(session));
+        }
+
+        let name_lower = model_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let use_bgr = match std::env::var("EMBEDDER_COLOR_ORDER")
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
+            "bgr" => true,
+            "rgb" => false,
+            _ => name_lower.contains("adaface"),
+        };
 
         Ok(Self {
-            session: Mutex::new(session),
+            sessions,
+            next_idx: AtomicUsize::new(0),
+            use_bgr,
         })
     }
 
-    /// Computes Horizontal-Flip Test-Time Augmentation (TTA) embedding:
-    /// L2(embed(face) + embed(flip_horizontal(face))).
-    /// Applies mild unsharp-mask sharpening when `is_blurry` is true.
-    pub fn embed_with_tta(&self, aligned_112: &RgbImage, is_blurry: bool) -> AppResult<Vec<f32>> {
-        let prepared = if is_blurry {
-            unsharp_mask_mild(aligned_112, 0.45)
-        } else {
-            aligned_112.clone()
-        };
-
-        let emb_orig = self.embed_raw(&prepared)?;
-        let flipped = flip_horizontal(&prepared);
-        let emb_flip = self.embed_raw(&flipped)?;
-
-        let combined: Vec<f32> = emb_orig
-            .iter()
-            .zip(emb_flip.iter())
-            .map(|(a, b)| a + b)
-            .collect();
-
-        Ok(l2_normalize(&combined))
+    fn acquire_session(&self) -> AppResult<std::sync::MutexGuard<'_, Session>> {
+        for s in &self.sessions {
+            if let Ok(guard) = s.try_lock() {
+                return Ok(guard);
+            }
+        }
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
+        self.sessions[idx]
+            .lock()
+            .map_err(|_| AppError::Ml("Embedder mutex poisoned".to_string()))
     }
 
-    fn embed_raw(&self, aligned_112: &RgbImage) -> AppResult<Vec<f32>> {
-        let plane = 112 * 112;
-        let mut input = vec![0.0f32; 3 * plane];
-        for y in 0..112usize {
-            for x in 0..112usize {
-                let p = aligned_112.get_pixel(x as u32, y as u32);
-                let idx = y * 112 + x;
-                input[idx] = (p[0] as f32 - 127.5) / 127.5;
-                input[plane + idx] = (p[1] as f32 - 127.5) / 127.5;
-                input[2 * plane + idx] = (p[2] as f32 - 127.5) / 127.5;
+    /// Batched ArcFace embedding extraction for `N` aligned 112x112 face crops.
+    /// - When `is_live_mode` is `false`: runs Horizontal-Flip TTA in a single `[2N, 3, 112, 112]` batch.
+    /// - When `is_live_mode` is `true`: skips horizontal flip TTA and runs a single `[N, 3, 112, 112]` batch.
+    pub fn embed_with_tta(
+        &self,
+        faces: &[(&RgbImage, bool)],
+        is_live_mode: bool,
+    ) -> AppResult<Vec<Vec<f32>>> {
+        if faces.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut batch_images: Vec<RgbImage> =
+            Vec::with_capacity(faces.len() * if is_live_mode { 1 } else { 2 });
+
+        for &(aligned_112, is_blurry) in faces {
+            let prepared = if is_blurry && !is_live_mode {
+                unsharp_mask_mild(aligned_112, 0.45)
+            } else {
+                aligned_112.clone()
+            };
+            if !is_live_mode {
+                let flipped = flip_horizontal(&prepared);
+                batch_images.push(prepared);
+                batch_images.push(flipped);
+            } else {
+                batch_images.push(prepared);
             }
         }
 
-        let input_tensor = Tensor::from_array(([1usize, 3, 112, 112], input))
-            .map_err(|e| AppError::Ml(format!("Embedder tensor creation failed: {e}")))?;
+        let raw_embeddings = self.embed_batch_raw(&batch_images)?;
+        if is_live_mode {
+            return Ok(raw_embeddings.into_iter().map(|v| l2_normalize(&v)).collect());
+        }
 
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| AppError::Ml("Embedder mutex poisoned".to_string()))?;
+        let mut results = Vec::with_capacity(faces.len());
+        for pair in raw_embeddings.chunks_exact(2) {
+            let combined: Vec<f32> = pair[0]
+                .iter()
+                .zip(pair[1].iter())
+                .map(|(a, b)| a + b)
+                .collect();
+            results.push(l2_normalize(&combined));
+        }
+        Ok(results)
+    }
+
+    fn embed_batch_raw(&self, images: &[RgbImage]) -> AppResult<Vec<Vec<f32>>> {
+        let batch_n = images.len();
+        if batch_n == 0 {
+            return Ok(Vec::new());
+        }
+
+        let plane = 112 * 112;
+        let stride = 3 * plane;
+        let mut input = vec![0.0f32; batch_n * stride];
+
+        for (b, img) in images.iter().enumerate() {
+            let base = b * stride;
+            for y in 0..112usize {
+                for x in 0..112usize {
+                    let p = img.get_pixel(x as u32, y as u32);
+                    let idx = y * 112 + x;
+                    let (c0, c1, c2) = if self.use_bgr {
+                        (p[2], p[1], p[0])
+                    } else {
+                        (p[0], p[1], p[2])
+                    };
+                    input[base + idx] = (c0 as f32 - 127.5) / 127.5;
+                    input[base + plane + idx] = (c1 as f32 - 127.5) / 127.5;
+                    input[base + 2 * plane + idx] = (c2 as f32 - 127.5) / 127.5;
+                }
+            }
+        }
+
+        let input_tensor = Tensor::from_array(([batch_n, 3, 112, 112], input))
+            .map_err(|e| AppError::Ml(format!("Embedder batch tensor creation failed: {e}")))?;
+
+        let mut session = self.acquire_session()?;
 
         let outputs = session
             .run(ort::inputs![input_tensor])
-            .map_err(|e| AppError::Ml(format!("ArcFace inference failed: {e}")))?;
+            .map_err(|e| AppError::Ml(format!("ArcFace batch inference failed: {e}")))?;
 
-        let (_, raw_slice) = outputs[0]
+        let (shape, raw_slice) = outputs[0]
             .try_extract_tensor::<f32>()
-            .map_err(|e| AppError::Ml(format!("Extract embedding failed: {e}")))?;
+            .map_err(|e| AppError::Ml(format!("Extract batch embedding failed: {e}")))?;
 
-        Ok(l2_normalize(raw_slice))
+        let dim = if shape.len() == 2 && shape[1] > 0 {
+            shape[1] as usize
+        } else {
+            512
+        };
+
+        let mut out = Vec::with_capacity(batch_n);
+        for chunk in raw_slice.chunks_exact(dim).take(batch_n) {
+            out.push(chunk.to_vec());
+        }
+        Ok(out)
     }
 }
 

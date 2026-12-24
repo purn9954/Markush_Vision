@@ -132,7 +132,7 @@ export function InvestigationsPage({ userId }: Props) {
   });
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
+    <div className="archive-scope" style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
       {/* Header Bar */}
       <div
         style={{

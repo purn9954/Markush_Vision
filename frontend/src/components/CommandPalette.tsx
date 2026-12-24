@@ -49,19 +49,25 @@ export function CommandPalette({ open, userId, onClose }: CommandPaletteProps) {
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     const timer = setTimeout(async () => {
       try {
         const [p, m] = await Promise.all([
           listPersons(userId, query.trim() || undefined, 6, 0),
           listMedia(userId, { limit: 6, offset: 0 }),
         ]);
-        setPersons(p);
-        setMedia(m);
+        if (!cancelled) {
+          setPersons(p);
+          setMedia(m);
+        }
       } catch {
         // Keep navigation entries available even if API is offline
       }
     }, 150);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [open, userId, query]);
 
   const entries = useMemo(() => {

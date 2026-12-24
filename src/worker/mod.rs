@@ -13,10 +13,12 @@ pub fn spawn_worker_pool(ctx: Arc<WorkerContext>, concurrency: usize) {
         let worker_ctx = Arc::clone(&ctx);
         tokio::spawn(async move {
             tracing::info!(worker_idx, "Face processing worker started");
+            let mut err_backoff = Duration::from_millis(400);
 
             loop {
                 match worker_ctx.pg.claim_next_job().await {
                     Ok(Some(job)) => {
+                        err_backoff = Duration::from_millis(400);
                         tracing::info!(worker_idx, job_id = %job.id, media_id = %job.media_id, "Processing job");
                         match process_job(&worker_ctx, &job).await {
                             Ok(faces_count) => {
@@ -37,11 +39,13 @@ pub fn spawn_worker_pool(ctx: Arc<WorkerContext>, concurrency: usize) {
                         }
                     }
                     Ok(None) => {
+                        err_backoff = Duration::from_millis(400);
                         sleep(Duration::from_millis(400)).await;
                     }
                     Err(e) => {
-                        tracing::error!(worker_idx, error = %e, "Error polling job queue");
-                        sleep(Duration::from_secs(2)).await;
+                        tracing::error!(worker_idx, error = %e, backoff_ms = err_backoff.as_millis(), "Error polling job queue");
+                        sleep(err_backoff).await;
+                        err_backoff = (err_backoff * 2).min(Duration::from_secs(30));
                     }
                 }
             }

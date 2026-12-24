@@ -117,7 +117,7 @@ export function JobsPage({ userId }: Props) {
   const jobs = data?.jobs ?? [];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
+    <div className="archive-scope" style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
       <div
         style={{
           padding: "16px 20px",

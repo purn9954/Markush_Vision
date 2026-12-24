@@ -70,6 +70,7 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
   const inFlightRef = useRef(false);
   const snapshotsRef = useRef<File[]>([]);
   const lastSnapshotTsRef = useRef<number>(0);
+  const errorStreakRef = useRef<number>(0);
 
   function stopStreamOnly() {
     if (streamRef.current) {
@@ -160,7 +161,8 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
       if (!blob) return;
 
       const file = new File([blob], `camera_${Date.now()}.jpg`, { type: "image/jpeg" });
-      const res = await searchByFace(userId, file);
+      const res = await searchByFace(userId, file, true);
+      errorStreakRef.current = 0;
       setScanError(null);
       setFramesScanned((n) => n + 1);
       setLiveFaces(res.faces);
@@ -251,7 +253,7 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
               }
             }
           }
-          return next;
+          return next.slice(-50);
         });
       }
 
@@ -267,21 +269,39 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
         }
       }
     } catch (err) {
+      errorStreakRef.current = Math.min(4, errorStreakRef.current + 1);
       setScanError((err as Error).message);
     } finally {
       inFlightRef.current = false;
     }
   }
 
-  // Live detection loop every 750ms while camera is active and tab is visible
+  // Live detection loop every 750ms (with exponential backoff on errors) while camera is active and tab is visible
   useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => {
-      if (!document.hidden) {
-        void captureCurrentFrame(false);
-      }
-    }, 750);
-    return () => clearInterval(timer);
+    if (!running) {
+      errorStreakRef.current = 0;
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delay = errorStreakRef.current > 0
+        ? Math.min(5000, 750 * Math.pow(2, errorStreakRef.current))
+        : 750;
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (!document.hidden) {
+          await captureCurrentFrame(false);
+        }
+        scheduleNext();
+      }, delay);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, [running, userId, mode]);
 
   return (
@@ -372,6 +392,7 @@ export function LiveCameraPanel({ userId, mode, onCameraStopAdd }: LiveCameraPan
           <div className="bbox-container" style={{ display: "inline-block" }}>
             <video
               ref={videoRef}
+              aria-label="Live camera biometric feed"
               autoPlay
               playsInline
               muted

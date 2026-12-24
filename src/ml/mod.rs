@@ -2,7 +2,9 @@ pub mod aligner;
 pub mod detector;
 pub mod embedder;
 pub mod exif;
+pub mod person_detector;
 pub mod quality;
+pub mod restorer;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -12,12 +14,15 @@ use image::DynamicImage;
 use crate::error::{AppError, AppResult};
 use aligner::{align_face_112, crop_face_jpeg};
 use detector::{DetectConfig, ScrfdDetector};
-use embedder::ArcFaceEmbedder;
+use embedder::{cosine_similarity, ArcFaceEmbedder};
+use person_detector::{associate_face_to_person, PersonBox, YoloPersonDetector};
 use quality::compute_face_quality;
+use restorer::GfpganRestorer;
 
 #[derive(Debug, Clone)]
 pub struct ExtractedFace {
     pub bbox: [f32; 4],
+    pub person_bbox: Option<[f32; 4]>,
     pub confidence: f32,
     pub embedding: Vec<f32>,
     pub crop_jpeg: Vec<u8>,
@@ -25,15 +30,24 @@ pub struct ExtractedFace {
     pub blur_score: f32,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PipelineOptions {
+    pub crowd_mode: bool,
+    pub is_live_mode: bool,
+}
+
 /// End-to-end Deep Learning Face Pipeline:
-/// 1. SCRFD CNN -> bounding boxes + 5 facial landmarks (with 2x2 tiled fallback)
+/// 1. SCRFD CNN -> bounding boxes + 5 facial landmarks (dynamic size + 2x2 tiled fallback)
 /// 2. Similarity transform -> 112x112 aligned face
 /// 3. Quality & Blur scoring (Laplacian variance + pose symmetry)
-/// 4. ArcFace ResNet -> Horizontal-Flip TTA L2-normalized 512-D embedding
+/// 4. Batched ArcFace ResNet -> [N or 2N, 3, 112, 112] L2-normalized 512-D embeddings
 #[derive(Clone)]
 pub struct FacePipeline {
     detector: Arc<ScrfdDetector>,
     embedder: Arc<ArcFaceEmbedder>,
+    restorer: Option<Arc<GfpganRestorer>>,
+    person_detector: Option<Arc<YoloPersonDetector>>,
+    model_version: String,
 }
 
 impl FacePipeline {
@@ -57,11 +71,39 @@ impl FacePipeline {
             min_face_size,
         )?;
         let embedder = ArcFaceEmbedder::load(&env, embedder_path)?;
+        let models_dir = embedder_path.parent().unwrap_or_else(|| Path::new("./models"));
+        let gfpgan_path = std::env::var("GFPGAN_MODEL_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| models_dir.join("gfpgan.onnx"));
+        let yolo_path = std::env::var("PERSON_DETECTOR_MODEL_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| models_dir.join("yolov8n.onnx"));
+        let restorer = GfpganRestorer::try_load(&env, &gfpgan_path).map(Arc::new);
+        let person_detector = YoloPersonDetector::try_load(&env, &yolo_path).map(Arc::new);
+        let model_version = embedder_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("arcface")
+            .to_string();
 
         Ok(Self {
             detector: Arc::new(detector),
             embedder: Arc::new(embedder),
+            restorer,
+            person_detector,
+            model_version,
         })
+    }
+
+    pub fn model_version(&self) -> &str {
+        &self.model_version
+    }
+
+    pub fn detect_persons(&self, img: &DynamicImage) -> AppResult<Vec<PersonBox>> {
+        match &self.person_detector {
+            Some(pd) => pd.detect_persons(img),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub fn process_image(&self, img: &DynamicImage) -> AppResult<Vec<ExtractedFace>> {
@@ -82,21 +124,109 @@ impl FacePipeline {
         cfg: Option<&DetectConfig>,
         crowd_mode: bool,
     ) -> AppResult<Vec<ExtractedFace>> {
-        let detections = match cfg {
-            Some(c) => self.detector.detect_with_crowd_mode(img, c, crowd_mode)?,
-            None => self.detector.detect(img)?,
+        self.process_image_full(
+            img,
+            cfg,
+            PipelineOptions {
+                crowd_mode,
+                is_live_mode: false,
+            },
+        )
+    }
+
+    pub fn process_image_full(
+        &self,
+        img: &DynamicImage,
+        cfg: Option<&DetectConfig>,
+        opts: PipelineOptions,
+    ) -> AppResult<Vec<ExtractedFace>> {
+        // Run SCRFD face detection and YOLOv8-N person detection in parallel on the full image
+        let (detections, person_boxes) = if !opts.is_live_mode {
+            if let Some(pd) = &self.person_detector {
+                std::thread::scope(|s| {
+                    let person_handle = s.spawn(|| pd.detect_persons(img).unwrap_or_default());
+                    let det_res = match cfg {
+                        Some(c) => {
+                            self.detector
+                                .detect_with_options(img, c, opts.crowd_mode, opts.is_live_mode)
+                        }
+                        None => self.detector.detect(img),
+                    };
+                    let persons = person_handle.join().unwrap_or_default();
+                    det_res.map(|dets| (dets, persons))
+                })?
+            } else {
+                let dets = match cfg {
+                    Some(c) => {
+                        self.detector
+                            .detect_with_options(img, c, opts.crowd_mode, opts.is_live_mode)?
+                    }
+                    None => self.detector.detect(img)?,
+                };
+                (dets, Vec::new())
+            }
+        } else {
+            let dets = match cfg {
+                Some(c) => {
+                    self.detector
+                        .detect_with_options(img, c, opts.crowd_mode, opts.is_live_mode)?
+                }
+                None => self.detector.detect(img)?,
+            };
+            (dets, Vec::new())
         };
 
-        let mut results = Vec::with_capacity(detections.len());
+        if detections.is_empty() {
+            return Ok(Vec::new());
+        }
 
+        let mut prepared = Vec::with_capacity(detections.len());
         for det in detections {
+            let person_bbox =
+                associate_face_to_person(&det.bbox, &person_boxes).map(|idx| person_boxes[idx].bbox);
             let aligned = align_face_112(img, &det.landmarks);
             let qual = compute_face_quality(&aligned, &det.bbox, det.confidence, &det.landmarks);
-            let embedding = self.embedder.embed_with_tta(&aligned, qual.is_blurry)?;
             let crop_jpeg = crop_face_jpeg(img, &det.bbox)?;
+            prepared.push((det, person_bbox, aligned, qual, crop_jpeg));
+        }
 
+        let batch_refs: Vec<(&image::RgbImage, bool)> = prepared
+            .iter()
+            .map(|(_, _, aligned, qual, _)| (aligned, qual.is_blurry))
+            .collect();
+
+        let mut embeddings = self
+            .embedder
+            .embed_with_tta(&batch_refs, opts.is_live_mode)?;
+
+        // Blur-gated GFPGAN restoration with AdaFace/ArcFace identity drift check
+        if !opts.is_live_mode {
+            if let Some(restorer) = &self.restorer {
+                for (idx, (_, _, aligned, qual, _)) in prepared.iter().enumerate() {
+                    if qual.is_blurry {
+                        if let Ok(restored) = restorer.restore_aligned_112(aligned) {
+                            if let Ok(mut res_embs) =
+                                self.embedder.embed_with_tta(&[(&restored, false)], false)
+                            {
+                                if let Some(restored_emb) = res_embs.pop() {
+                                    if cosine_similarity(&embeddings[idx], &restored_emb) >= 0.45 {
+                                        embeddings[idx] = restored_emb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(prepared.len());
+        for ((det, person_bbox, _, qual, crop_jpeg), embedding) in
+            prepared.into_iter().zip(embeddings)
+        {
             results.push(ExtractedFace {
                 bbox: det.bbox,
+                person_bbox,
                 confidence: det.confidence,
                 embedding,
                 crop_jpeg,
@@ -106,5 +236,26 @@ impl FacePipeline {
         }
 
         Ok(results)
+    }
+
+    /// Re-embed an existing stored face crop (uses 5-point alignment if detected, else 112x112 resize).
+    pub fn embed_crop_image(&self, img: &DynamicImage) -> AppResult<Vec<f32>> {
+        if let Ok(dets) = self.detector.detect(img) {
+            if let Some(det) = dets.into_iter().next() {
+                let aligned = align_face_112(img, &det.landmarks);
+                let qual = compute_face_quality(&aligned, &det.bbox, det.confidence, &det.landmarks);
+                let mut embs = self.embedder.embed_with_tta(&[(&aligned, qual.is_blurry)], false)?;
+                if let Some(emb) = embs.pop() {
+                    return Ok(emb);
+                }
+            }
+        }
+        let rgb = img
+            .resize_exact(112, 112, image::imageops::FilterType::CatmullRom)
+            .to_rgb8();
+        let is_blurry = quality::laplacian_variance(&rgb) < 45.0;
+        let mut embs = self.embedder.embed_with_tta(&[(&rgb, is_blurry)], false)?;
+        embs.pop()
+            .ok_or_else(|| AppError::Ml("Failed to compute face embedding".to_string()))
     }
 }

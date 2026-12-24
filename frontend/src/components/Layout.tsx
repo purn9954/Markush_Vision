@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { API_BASE } from "../api";
 import { CommandPalette } from "./CommandPalette";
+import { RescanStatusBanner } from "./RescanStatusBanner";
 
 function resolvePageTitle(pathname: string): string {
   if (pathname === "/") return "Dashboard";
@@ -15,8 +16,10 @@ function resolvePageTitle(pathname: string): string {
   if (pathname.startsWith("/media")) return "Media Archive";
   if (pathname.startsWith("/investigations/")) return "Case Workspace";
   if (pathname.startsWith("/investigations")) return "Investigations";
+  if (pathname.startsWith("/surveillance")) return "Live Surveillance";
   if (pathname.startsWith("/history")) return "History";
   if (pathname.startsWith("/jobs")) return "Background Jobs";
+  if (pathname.startsWith("/security")) return "Admin Security";
   if (pathname.startsWith("/settings")) return "Settings";
   if (pathname.startsWith("/about")) return "System Information";
   return "Markush Vision";
@@ -25,6 +28,8 @@ function resolvePageTitle(pathname: string): string {
 interface LayoutProps {
   userId: string;
   onUserIdChange: (next: string) => void;
+  adminName?: string;
+  onLogout?: () => void;
 }
 
 function NavIcon({ path }: { path: string }) {
@@ -46,13 +51,23 @@ function NavIcon({ path }: { path: string }) {
   );
 }
 
-export function Layout({ userId, onUserIdChange }: LayoutProps) {
+export function Layout({ userId, onUserIdChange, adminName, onLogout }: LayoutProps) {
   const location = useLocation();
   const pageTitle = resolvePageTitle(location.pathname);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [sysInfo, setSysInfo] = useState<{ embedder_model?: string; match_threshold?: number } | null>(null);
+
+  useEffect(() => {
+    fetch(`${API_BASE}/system/info`, { credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d) setSysInfo(d);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -116,6 +131,7 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
         { to: "/add-face", title: "Ingest & Add Face", icon: "M12 5v14M5 12h14" },
         { to: "/match", title: "Face Match", icon: "M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z" },
         { to: "/compare", title: "1:1 Verify", icon: "M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" },
+        { to: "/surveillance", title: "Live Surveillance", icon: "M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14M5 18h8a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2z" },
         { to: "/search", title: "Subject Search", icon: "M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM21 21l-4.35-4.35" },
       ],
     },
@@ -125,6 +141,7 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
         { to: "/persons", title: "Person Profiles", icon: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" },
         { to: "/media", title: "Media Archive", icon: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21" },
         { to: "/investigations", title: "Investigations", icon: "M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 5a2 2 0 0 0 2 2h2a2 2 0 0 0 2-2M9 5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2m-6 9l2 2 4-4" },
+        { to: "/osint", title: "Web Intelligence & OSINT", icon: "M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm-1-13h2v6h-2zm0 8h2v2h-2z" },
       { to: "/history", title: "History", icon: "M12 8v4l3 3M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5" },
       ],
     },
@@ -132,6 +149,7 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
       label: "System",
       items: [
         { to: "/jobs", title: "Background Jobs", icon: "M4 6h16M4 12h16M4 18h10" },
+        { to: "/security", title: "Admin Security", icon: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" },
         { to: "/settings", title: "Settings", icon: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1.02 1.4 1.1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" },
         { to: "/about", title: "System Information", icon: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16v-4M12 8h.01" },
       ],
@@ -241,7 +259,7 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
           </div>
           {!collapsed && (
             <div className="mono" style={{ fontSize: "0.66rem", marginTop: 4 }}>
-              SCRFD · ArcFace · Qdrant
+              SCRFD · AdaFace · Qdrant
             </div>
           )}
         </div>
@@ -284,6 +302,17 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
           </div>
 
           <div className="topbar-right">
+            {sysInfo?.embedder_model && (
+              <span
+                className="status-pill"
+                title={`Active Embedder: ${sysInfo.embedder_model} · Match Threshold: ${Math.round((sysInfo.match_threshold ?? 0.45) * 100)}%`}
+              >
+                <span className="status-pill-full">
+                  {sysInfo.embedder_model.toUpperCase()} · {Math.round((sysInfo.match_threshold ?? 0.45) * 100)}%
+                </span>
+                <span className="status-pill-short">{sysInfo.embedder_model}</span>
+              </span>
+            )}
             <span
               className={`status-pill ${
                 backendOnline === true ? "online" : backendOnline === false ? "offline" : ""
@@ -321,10 +350,22 @@ export function Layout({ userId, onUserIdChange }: LayoutProps) {
                 placeholder="user_1"
               />
             </div>
+            {onLogout && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={onLogout}
+                title={`Signed in as ${adminName || "Admin"} — Click to lock/logout`}
+                style={{ padding: "5px 9px", fontSize: "0.72rem", flexShrink: 0 }}
+              >
+                Lock
+              </button>
+            )}
           </div>
         </header>
 
         <main className="content">
+          <RescanStatusBanner userId={userId} />
           <Outlet />
         </main>
       </div>

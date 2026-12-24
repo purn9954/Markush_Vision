@@ -11,6 +11,8 @@ export interface MediaRecord {
   status: "pending" | "processing" | "completed" | "failed";
   faces_detected: number;
   error_message: string | null;
+  sha256_hash?: string | null;
+  hash_verified_at?: string | null;
   created_at: string;
 }
 
@@ -59,6 +61,7 @@ export interface InvestigationPersonRecord {
   face_count: number;
   is_watchlist?: boolean;
   watchlist_reason?: string | null;
+  custom_fields?: Record<string, string>;
   created_at: string;
 }
 
@@ -106,21 +109,23 @@ export interface InvestigationEventRecord {
   created_at: string;
 }
 
+export interface CompareSideFaceItem {
+  index: number;
+  label: string;
+  source_kind?: "file" | "person";
+  source_index?: number;
+  source_name?: string;
+  crop_url: string;
+  det_confidence: number;
+  quality_score?: number;
+  bbox: [number, number, number, number];
+  image_width?: number;
+  image_height?: number;
+}
+
 export interface FaceCompareResponse {
-  faces_a: Array<{
-    index: number;
-    label: string;
-    crop_url: string;
-    det_confidence: number;
-    bbox: [number, number, number, number];
-  }>;
-  faces_b: Array<{
-    index: number;
-    label: string;
-    crop_url: string;
-    det_confidence: number;
-    bbox: [number, number, number, number];
-  }>;
+  faces_a: CompareSideFaceItem[];
+  faces_b: CompareSideFaceItem[];
   pairs: Array<{
     index_a: number;
     index_b: number;
@@ -187,6 +192,7 @@ export interface PersonRecord {
   face_count: number;
   is_watchlist?: boolean;
   watchlist_reason?: string | null;
+  custom_fields?: Record<string, string>;
   created_at: string;
   updated_at: string;
 }
@@ -223,8 +229,10 @@ export interface FaceRecord {
 
 export interface SearchFaceResult {
   bbox: [number, number, number, number];
+  person_bbox?: [number, number, number, number] | null;
   det_confidence: number;
   quality_score?: number;
+  blur_score?: number;
   frame_timestamp_ms?: number | null;
   observations?: TrackObservation[];
   crop_data_url?: string | null;
@@ -318,13 +326,173 @@ async function apiFetch<T>(path: string, userId: string, init?: RequestInit): Pr
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers,
+    credentials: "include",
   });
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/v1/auth/")) {
+      window.dispatchEvent(new CustomEvent("mv:unauthorized"));
+    }
     throw new Error(data?.error?.message || `HTTP ${res.status}`);
   }
   return data as T;
+}
+
+export type AuthMode =
+  | "password_only"
+  | "face_only"
+  | "face_or_password"
+  | "face_and_password";
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  admin_name: string;
+  auth_mode: AuthMode;
+  has_face_enrolled: boolean;
+  has_password: boolean;
+  needs_initial_setup: boolean;
+}
+
+export interface AuthConfigResponse {
+  admin_name: string;
+  auth_mode: AuthMode;
+  has_face_enrolled: boolean;
+  admin_face_preview: string | null;
+  admin_person_id?: string | null;
+  has_password: boolean;
+}
+
+export async function getAuthStatus(): Promise<AuthStatusResponse> {
+  return apiFetch<AuthStatusResponse>("/api/v1/auth/status", "user_1");
+}
+
+export async function loginWithPassword(
+  password: string,
+  preauthToken?: string | null
+): Promise<{
+  authenticated: boolean;
+  requires_second_factor?: "face" | "password";
+  preauth_token?: string;
+  admin_name?: string;
+}> {
+  return apiFetch("/api/v1/auth/login-password", "user_1", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      password,
+      preauth_token: preauthToken || undefined,
+    }),
+  });
+}
+
+export async function issueFaceChallenge(): Promise<{
+  challenge_id: string;
+  instruction: string;
+  expires_in_secs: number;
+}> {
+  return apiFetch("/api/v1/auth/face/challenge", "user_1", {
+    method: "POST",
+  });
+}
+
+export async function loginWithFace(
+  challengeId: string,
+  frames: Blob[],
+  preauthToken?: string | null
+): Promise<{
+  authenticated: boolean;
+  requires_second_factor?: "face" | "password";
+  preauth_token?: string;
+  similarity?: number;
+  admin_name?: string;
+}> {
+  const form = new FormData();
+  form.append("challenge_id", challengeId);
+  if (preauthToken) form.append("preauth_token", preauthToken);
+  frames.forEach((b, i) => form.append("frames", b, `frame_${i}.jpg`));
+  return apiFetch("/api/v1/auth/login-face", "user_1", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export async function logoutAuth(): Promise<void> {
+  await apiFetch("/api/v1/auth/logout", "user_1", { method: "POST" });
+}
+
+export async function getAuthConfig(userId = "user_1"): Promise<AuthConfigResponse> {
+  return apiFetch<AuthConfigResponse>("/api/v1/auth/config", userId);
+}
+
+export async function updateAuthConfig(
+  userId: string,
+  data: {
+    admin_name?: string;
+    auth_mode?: AuthMode;
+    current_password?: string;
+    new_password?: string;
+  }
+): Promise<AuthConfigResponse> {
+  return apiFetch<AuthConfigResponse>("/api/v1/auth/config", userId, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+}
+
+export async function enrollAdminFace(
+  userId: string,
+  file: File
+): Promise<AuthConfigResponse> {
+  const form = new FormData();
+  form.append("file", file);
+  return apiFetch<AuthConfigResponse>("/api/v1/auth/enroll-face", userId, {
+    method: "POST",
+    body: form,
+  });
+}
+
+export async function listPinnedPersons(
+  userId: string
+): Promise<{ persons: PersonRecord[]; count: number; max: number }> {
+  return apiFetch<{ persons: PersonRecord[]; count: number; max: number }>(
+    "/api/v1/persons/pinned",
+    userId
+  );
+}
+
+export async function setPersonPinned(
+  userId: string,
+  personId: string,
+  pinned: boolean
+): Promise<{ pinned: boolean; count: number; max: number; pinned_ids: string[] }> {
+  return apiFetch<{ pinned: boolean; count: number; max: number; pinned_ids: string[] }>(
+    `/api/v1/persons/${personId}/pin`,
+    userId,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pinned }),
+    }
+  );
+}
+
+export async function enrollAdminFromPerson(
+  userId: string,
+  personId: string
+): Promise<AuthConfigResponse> {
+  return apiFetch<AuthConfigResponse>("/api/v1/auth/enroll-from-person", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ person_id: personId }),
+  });
+}
+
+export async function clearAdminFace(userId: string): Promise<AuthConfigResponse> {
+  return apiFetch<AuthConfigResponse>("/api/v1/auth/enroll-face", userId, {
+    method: "DELETE",
+  });
 }
 
 export async function uploadMedia(
@@ -557,6 +725,45 @@ export async function reprocessMedia(userId: string, mediaId: string): Promise<v
   await apiFetch(`/api/v1/media/${mediaId}/reprocess`, userId, { method: "POST" });
 }
 
+export interface VerifyHashResult {
+  media_id: string;
+  match: boolean;
+  original_hash: string;
+  current_hash: string;
+  backfilled?: boolean;
+  verified_at?: string | null;
+}
+
+export async function verifyMediaHash(userId: string, mediaId: string): Promise<VerifyHashResult> {
+  return apiFetch<VerifyHashResult>(`/api/v1/media/${mediaId}/verify-hash`, userId, {
+    method: "POST",
+  });
+}
+
+export interface PersonGraphNode {
+  id: string;
+  name: string;
+  photo: string;
+}
+
+export interface PersonGraphLink {
+  source: string;
+  target: string;
+  weight: number;
+}
+
+export interface PersonGraphResponse {
+  nodes: PersonGraphNode[];
+  links: PersonGraphLink[];
+}
+
+export async function getPersonGraph(
+  userId: string,
+  personId: string
+): Promise<PersonGraphResponse> {
+  return apiFetch<PersonGraphResponse>(`/api/v1/persons/${personId}/graph`, userId);
+}
+
 export async function suggestDuplicates(
   userId: string,
   minSimilarity = 0.72,
@@ -618,14 +825,179 @@ export async function updatePersonDetails(
     occupation?: string;
     tags?: string[];
     social_links?: SocialLink[];
+    custom_fields?: Record<string, string>;
   }
 ): Promise<PersonRecord> {
-  const res = await apiFetch<{ person: PersonRecord }>(`/api/v1/persons/${personId}`, userId, {
-    method: "PATCH",
+  const res = await apiFetch<{ person: PersonRecord }>(`/api/v1/persons/${personId}/update`, userId, {
+    method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(details),
   });
   return res.person;
+}
+
+export async function bulkDeletePersons(
+  userId: string,
+  ids: string[]
+): Promise<{ deleted: number }> {
+  return apiFetch<{ deleted: number }>("/api/v1/persons/bulk-delete", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids }),
+  });
+}
+
+export async function bulkMergePersons(
+  userId: string,
+  ids: string[],
+  targetId: string
+): Promise<{ target_id: string; merged_count: number }> {
+  return apiFetch<{ target_id: string; merged_count: number }>("/api/v1/persons/bulk-merge", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids, target_id: targetId }),
+  });
+}
+
+export async function getCustomFieldSchema(userId: string): Promise<string[]> {
+  const res = await apiFetch<{ fields: string[] }>("/api/v1/settings/custom-fields", userId);
+  return res.fields || [];
+}
+
+export async function setCustomFieldSchema(
+  userId: string,
+  fields: string[]
+): Promise<string[]> {
+  const res = await apiFetch<{ fields: string[] }>("/api/v1/settings/custom-fields", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ fields }),
+  });
+  return res.fields || [];
+}
+
+export interface CameraRecord {
+  id: string;
+  user_id: string;
+  rtsp_url: string;
+  name: string;
+  hls_url?: string | null;
+  watchlist_id?: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WatchlistMemberRecord {
+  person_id: string;
+  name: string | null;
+  primary_face_path: string;
+}
+
+export interface WatchlistRecord {
+  id: string;
+  name: string;
+  created_at: string;
+  members: WatchlistMemberRecord[];
+}
+
+export interface CctvAlertEvent {
+  type: "CCTV_ALERT";
+  camera_id: string;
+  camera_name: string;
+  person_id: string;
+  matched_person: string;
+  similarity: number;
+  snapshot_url: string;
+  timestamp: string;
+}
+
+export function getWebSocketUrl(): string {
+  if (API_BASE) {
+    return `${API_BASE.replace(/^http/, "ws")}/api/v1/ws`;
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/api/v1/ws`;
+}
+
+export async function listCameras(userId: string): Promise<CameraRecord[]> {
+  const res = await apiFetch<{ cameras: CameraRecord[] }>("/api/v1/cameras", userId);
+  return res.cameras || [];
+}
+
+export async function createCamera(
+  userId: string,
+  payload: {
+    name: string;
+    rtsp_url: string;
+    hls_url?: string;
+    watchlist_id?: string | null;
+    is_active?: boolean;
+  }
+): Promise<CameraRecord> {
+  const res = await apiFetch<{ camera: CameraRecord }>("/api/v1/cameras", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.camera;
+}
+
+export async function toggleCamera(
+  userId: string,
+  cameraId: string,
+  isActive: boolean
+): Promise<CameraRecord> {
+  const res = await apiFetch<{ camera: CameraRecord }>(`/api/v1/cameras/${cameraId}/toggle`, userId, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ is_active: isActive }),
+  });
+  return res.camera;
+}
+
+export async function deleteCamera(userId: string, cameraId: string): Promise<void> {
+  await apiFetch(`/api/v1/cameras/${cameraId}`, userId, { method: "DELETE" });
+}
+
+export async function listWatchlists(userId: string): Promise<WatchlistRecord[]> {
+  const res = await apiFetch<{ watchlists: WatchlistRecord[] }>("/api/v1/watchlists", userId);
+  return res.watchlists || [];
+}
+
+export async function createWatchlist(userId: string, name: string): Promise<WatchlistRecord> {
+  const res = await apiFetch<{ watchlist: WatchlistRecord }>("/api/v1/watchlists", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  return { ...res.watchlist, members: [] };
+}
+
+export async function deleteWatchlist(userId: string, watchlistId: string): Promise<void> {
+  await apiFetch(`/api/v1/watchlists/${watchlistId}`, userId, { method: "DELETE" });
+}
+
+export async function addWatchlistMember(
+  userId: string,
+  watchlistId: string,
+  personId: string
+): Promise<void> {
+  await apiFetch(`/api/v1/watchlists/${watchlistId}/members`, userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ person_id: personId }),
+  });
+}
+
+export async function removeWatchlistMember(
+  userId: string,
+  watchlistId: string,
+  personId: string
+): Promise<void> {
+  await apiFetch(`/api/v1/watchlists/${watchlistId}/members/${personId}`, userId, {
+    method: "DELETE",
+  });
 }
 
 export async function setPrimaryAvatar(
@@ -643,7 +1015,8 @@ export async function setPrimaryAvatar(
 
 export async function searchByFace(
   userId: string,
-  file: File
+  file: File,
+  liveMode = false
 ): Promise<{
   media_type?: "image" | "video";
   frames_analyzed?: number;
@@ -653,6 +1026,9 @@ export async function searchByFace(
 }> {
   const form = new FormData();
   form.append("file", file);
+  if (liveMode) {
+    form.append("live_mode", "true");
+  }
   return apiFetch("/api/v1/search/face", userId, { method: "POST", body: form });
 }
 
@@ -724,15 +1100,23 @@ export async function compareFaces1to1(
   opts: {
     fileA?: File | null;
     fileB?: File | null;
+    filesA?: File[];
+    filesB?: File[];
     personIdA?: string | null;
     personIdB?: string | null;
+    personIdsA?: string[];
+    personIdsB?: string[];
   }
 ): Promise<FaceCompareResponse> {
   const form = new FormData();
   if (opts.fileA) form.append("file_a", opts.fileA);
   if (opts.fileB) form.append("file_b", opts.fileB);
+  for (const f of opts.filesA ?? []) form.append("files_a", f);
+  for (const f of opts.filesB ?? []) form.append("files_b", f);
   if (opts.personIdA) form.append("person_id_a", opts.personIdA);
   if (opts.personIdB) form.append("person_id_b", opts.personIdB);
+  for (const id of opts.personIdsA ?? []) form.append("person_ids_a", id);
+  for (const id of opts.personIdsB ?? []) form.append("person_ids_b", id);
   return apiFetch<FaceCompareResponse>("/api/v1/search/compare", userId, {
     method: "POST",
     body: form,

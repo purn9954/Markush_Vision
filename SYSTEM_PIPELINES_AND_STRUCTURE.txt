@@ -1,0 +1,264 @@
+================================================================================
+MARKUSH_VISION — VERIFIED CODEBASE STRUCTURE & REAL PROCESS PIPELINES
+Generated from actual source inspection of /home/purn/face (no mock/assumed items)
+================================================================================
+
+1. VERIFIED DIRECTORY & FILE STRUCTURE
+--------------------------------------------------------------------------------
+A. Backend (Rust / Axum / Tokio / SQLx / ORT) — src/
+  - src/main.rs                    : CLI flags (--import-actors, --import-imdb-wiki), DB/Qdrant/ML init, worker pool, Axum server
+  - src/config/mod.rs              : AppConfig (.env + runtime path config; detector, embedder, threshold defaults)
+  - src/error/mod.rs               : AppError / AppResult HTTP error mapping
+  - src/storage/mod.rs             : StorageService (raw media, face crops, frames, person files, investigation files, SHA-256)
+  - src/actors_import.rs           : CLI bulk actor dataset importer
+  - src/imdb_wiki_import.rs        : CLI IMDB-Wiki dataset importer
+
+  ML Pipeline (src/ml/):
+  - src/ml/mod.rs                  : FacePipeline, ExtractedFace, PipelineOptions
+  - src/ml/exif.rs                 : EXIF orientation normalization (load_oriented_image / open_oriented_image)
+  - src/ml/detector.rs             : ScrfdDetector (det_10g.onnx, dynamic resize + 2x2 tiled fallback, 5 landmarks)
+  - src/ml/person_detector.rs      : YoloPersonDetector (yolov8n.onnx, [1,3,640,640] -> [1,84,8400], NMS, center-point association)
+  - src/ml/aligner.rs              : 5-point Umeyama similarity transform to 112x112 + JPEG cropper
+  - src/ml/quality.rs              : Laplacian variance blur score + landmark pose symmetry + overall quality score
+  - src/ml/restorer.rs             : GfpganRestorer (gfpgan.onnx, 112->512->112 restoration)
+  - src/ml/embedder.rs             : ArcFaceEmbedder (supports AdaFace BGR/RGB auto-detect, Flip-TTA, L2 normalize, cosine_similarity)
+
+  Database Layer (src/db/):
+  - src/db/mod.rs                  : Re-exports PostgresRepo, VectorRepo
+  - src/db/postgres.rs             : PostgreSQL 16/17 pool, schema migrations, persons/faces/media/jobs/investigations/audit queries
+  - src/db/vector_qdrant.rs        : Qdrant gRPC client (collection "face_embeddings", HNSW + Int8 quantization, face + centroid points)
+
+  Video & Surveillance:
+  - src/video/mod.rs               : FFmpeg image2pipe MJPEG streaming, VideoFaceTrack, IoU+cosine upsert_best_video_track, top-3 mean embedding
+  - src/cctv/mod.rs                : CctvManager (RTSP FFmpeg 2 FPS decoding, watchlist-filtered matching, CCTV_ALERT broadcast)
+
+  Background Worker & OSINT:
+  - src/worker/mod.rs              : Bounded worker pool polling PostgreSQL jobs
+  - src/worker/processor.rs        : End-to-end async image/video job processor
+  - src/osint/mod.rs               : SSRF-safe URL validator + Python OSINT subprocess runner
+
+  HTTP / WebSocket API (src/api/):
+  - src/api/mod.rs                 : Public & protected Axum routers, CORS, body limit, auth & audit middleware, /storage static serve
+  - src/api/health.rs              : /health, /ready, /api/v1/system/info
+  - src/api/auth.rs                : Password login, admin face challenge/verify, session cookies, auth config
+  - src/api/media.rs               : Upload, staged preview, commit-staged, folder import, list/delete/reprocess/verify-hash, dashboard stats
+  - src/api/persons.rs             : CRUD, search, pinned, duplicates, co-appearances, graph, merge, bulk-delete/merge, files, watchlist
+  - src/api/search.rs              : /api/v1/search/face (image/video), /api/v1/search/compare (1:1 & batch)
+  - src/api/investigations.rs      : Investigations CRUD, batch media analyze, approve faces, link/unlink persons, docs, notes
+  - src/api/jobs.rs                : List/retry/cancel processing jobs
+  - src/api/admin.rs               : Runtime settings, path config, export, storage usage, integrity check/repair, Qdrant rescan, centroids, audit log, reset
+  - src/api/web_archive.rs         : Person web search/apply, background wiki_sync worker
+  - src/api/osint.rs               : OSINT investigations, sources, jobs, connectors, search, export
+  - src/api/cctv.rs                : Cameras CRUD/toggle/snapshot, Watchlists CRUD/members
+  - src/api/ws.rs                  : /api/v1/ws real-time CCTV alert WebSocket
+
+B. SQL Migrations — migrations/
+  - 001_initial_schema.sql .. 017_face_model_version.sql (users, persons, faces, media, processing_jobs, investigations,
+    investigation_persons/documents/notes/events, auth, OSINT tier 1/2/3/clusters/seeds, faces.model_version)
+
+C. Active ONNX Models — models/
+  - models/det_10g.onnx            : SCRFD-10GF face & 5-landmark detector (17M)
+  - models/adaface.onnx            : AdaFace 512-D embedder (249M, BGR)
+  - models/gfpgan.onnx             : GFPGAN v1.4 512x512 face restorer (325M)
+  - models/yolov8n.onnx            : YOLOv8-N 640x640 COCO person detector (13M)
+
+D. Python OSINT Toolkit — python_osint/
+  - python_osint/cli.py            : CLI entrypoint called by Rust osint/cctv/API
+  - python_osint/toolkit.py        : Connector registry & normalization
+  - python_osint/permutator.py     : Username/name case, spacing, separator & combo permutations
+  - python_osint/live_search.py    : Live web search orchestration
+  - python_osint/multi_engine.py   : Multi-engine query fan-out
+  - python_osint/exif_extractor.py : Image EXIF metadata extraction
+  - python_osint/reverse_image.py  : Perceptual hash / image matching
+  - python_osint/verification.py   : Multi-signal verification & clustering
+  - python_osint/models.py         : NormalizedRecord & data schemas
+  - python_osint/connectors/       : social.py, tier1.py, tier2.py, website.py
+  - python_osint/tests/test_connectors.py : Unit tests (9 tests)
+
+E. Scripts — scripts/
+  - scripts/evaluate_fmr_fnmr.py   : Parallel FMR/FNMR evaluator calling POST /api/v1/search/compare
+  - scripts/refine_cjp_dataset.py  : Cleans placeholders & links CJP rows to Master_Person_UID (*.cleaned.csv)
+  - scripts/import_cjp_dataset.py  : Imports cleaned CSVs with AdaFace dedup into ANTI-INDIA, CJP, ANTI-HINDU investigations
+  - scripts/process_datasets.py    : Dataset preprocessing helper
+  - scripts/extract_data.sh        : Dataset archive extraction helper
+
+F. Frontend (React 18 + TypeScript + Vite) — frontend/src/
+  - Core: main.tsx, App.tsx, api.ts, index.css, styles/theme.css
+  - Contexts & Shell: Layout.tsx, ToastContext.tsx, PageStateContext.tsx, CommandPalette.tsx, RescanStatusBanner.tsx, ErrorBoundary.tsx
+  - Shared UI: ui/Primitives.tsx, EmptyState.tsx, SkeletonGrid.tsx, ConfirmDialog.tsx, MediaViewerModal.tsx
+  - Biometric / Visualization Components: FaceDetectionOverlay.tsx, FaceScanLoader.tsx, LiveCameraPanel.tsx,
+    VideoFaceOverlayPlayer.tsx, RelationshipGraph.tsx
+  - Pages (19): LoginPage, DashboardPage, AddFacePage, MatchPage, CompareFacesPage, SearchPage, PersonsPage,
+    PersonDetailPage, CreatePersonPage, MediaGalleryPage, InvestigationsPage, InvestigationDetailPage,
+    SurveillancePage, OsintPage, HistoryPage, JobsPage, AdminSecurityPage, SettingsPage, AboutPage
+
+
+================================================================================
+2. ALL REAL PROCESS PIPELINES (STEP-BY-STEP)
+================================================================================
+
+--------------------------------------------------------------------------------
+PIPELINE 1: CORE ML IMAGE INFERENCE (src/ml/mod.rs -> process_image_full)
+--------------------------------------------------------------------------------
+1. Decode & EXIF Orient: load_oriented_image() reads bytes and applies EXIF rotation.
+2. Parallel Detection (on full image, when !is_live_mode and yolov8n.onnx loaded):
+   - Branch A (SCRFD - det_10g.onnx): detects face bounding boxes + 5 facial landmarks (eyes, nose, mouth corners),
+     with 2x2 tiled fallback for dense/crowd photos.
+   - Branch B (YOLOv8-N - yolov8n.onnx): detects whole-body COCO class-0 person boxes ([1,3,640,640] -> [1,84,8400] + NMS).
+3. Face-to-Person Association: associate_face_to_person() checks face center-point containment inside YOLOv8-N person_bbox.
+4. Alignment: align_face_112() runs 5-point Umeyama similarity transform to 112x112 RGB crop.
+5. Quality Scoring: compute_face_quality() computes Laplacian variance (blur_score), pose symmetry, is_blurry (<45.0), and overall_score.
+6. Primary Embedding: embed_with_tta() runs AdaFace (adaface.onnx, BGR) on original + horizontally flipped 112x112 crop and L2-normalizes 512-D vector.
+7. Blur-Gated GFPGAN Restoration (when !is_live_mode, qual.is_blurry, and gfpgan.onnx loaded):
+   - Upscale 112x112 -> 512x512 -> GfpganRestorer::restore_aligned_112() -> downscale 112x112.
+   - Re-embed restored face with AdaFace.
+   - Identity-drift check: accept restored embedding only if cosine_similarity(original, restored) >= 0.45.
+8. Output: Vec<ExtractedFace> { bbox, person_bbox, confidence, embedding (512-D), crop_jpeg, quality_score, blur_score }.
+
+--------------------------------------------------------------------------------
+PIPELINE 2: BACKGROUND MEDIA INGEST & WORKER QUEUE (media.rs -> worker/processor.rs)
+--------------------------------------------------------------------------------
+1. Upload: POST /api/v1/media/upload (or /import-folder) saves raw file under StorageService and computes SHA-256.
+2. Enqueue: PostgreSQL creates `media` (status='pending') + `processing_jobs` row.
+3. Worker Poll: src/worker/mod.rs workers claim jobs via `FOR UPDATE SKIP LOCKED`.
+4. Process Image or Video (src/worker/processor.rs):
+   - Image: open_oriented_image() -> FacePipeline::process_image_with_config().
+   - Video: process_video_streaming() (Pipeline 4) -> extracts deduplicated sharpest face tracks.
+5. Match or Create Person:
+   - Search Qdrant (VectorRepo::search_user_faces) at configured face_match_threshold (0.36).
+   - If matched: attach face crop + upsert Qdrant vector + insert_face(..., model_version='adaface') in PostgreSQL.
+   - If unmatched: create new `persons` row + save primary crop + insert_face(..., model_version='adaface') + upsert Qdrant vector.
+   - Compensating rollback deletes PG row/crop if Qdrant upsert fails.
+6. Finalize: Mark `media` and `processing_jobs` as `completed` (or `failed` with error).
+
+--------------------------------------------------------------------------------
+PIPELINE 3: STAGED PREVIEW & MANUAL COMMIT (src/api/media.rs)
+--------------------------------------------------------------------------------
+1. Preview: POST /api/v1/media/preview decodes image, runs FacePipeline, stores staged faces in AppState.staging (in-memory RwLock map),
+   and returns crops + top Qdrant matches + quality/blur info without writing to DB yet.
+2. User Review (AddFacePage.tsx): User selects/deselects faces, assigns existing person or fills new profile details.
+3. Commit: POST /api/v1/media/commit-staged persists selected faces to Storage + PostgreSQL (with model_version) + Qdrant, then clears staging.
+
+--------------------------------------------------------------------------------
+PIPELINE 4: VIDEO STREAMING & TRACKING (src/video/mod.rs)
+--------------------------------------------------------------------------------
+1. Spawn FFmpeg: `ffmpeg -i <video> -vf fps=<sample_fps> -f image2pipe -vcodec mjpeg pipe:1`.
+2. Stream Parse: Reads JPEG boundaries (0xFF 0xD8 .. 0xFF 0xD9) directly in memory without writing frames to disk.
+3. Per-Frame Inference: Runs FacePipeline on sampled frame.
+4. Track Grouping (upsert_best_video_track):
+   - Matches candidate face to existing VideoFaceTrack if cosine_similarity >= dedup_threshold OR
+     (|Δt| <= 1200ms AND bbox_iou >= 0.45 AND sim >= dedup_threshold * 0.65).
+   - Records TrackObservation { timestamp_ms, bbox, det_confidence }.
+   - Keeps top-3 sharpest (quality_score, embedding) pairs for track_mean_embedding() L2-normalized average.
+   - Retains only the single highest-quality JPEG frame in RAM per track.
+
+--------------------------------------------------------------------------------
+PIPELINE 5: FACE SEARCH & 1:1 / BATCH COMPARE (src/api/search.rs)
+--------------------------------------------------------------------------------
+A. Face Search (POST /api/v1/search/face):
+   1. Accepts image or video upload (plus optional `crowd_mode`, `live`, `threshold`).
+   2. Runs FacePipeline (image) or process_video_streaming (video).
+   3. Queries Qdrant search_user_faces(user_id, embedding, top_k=5, threshold).
+   4. Hydrates matched PersonRecord from PostgreSQL and returns bbox, person_bbox, det_confidence, quality_score, blur_score, crop_data_url, matches.
+B. 1:1 & Batch Verification (POST /api/v1/search/compare):
+   1. Extracts all faces from `file_a` (or `files_a[]`) and `file_b` (or `files_b[]`).
+   2. Computes pairwise cosine_similarity across all Face A x Face B pairs.
+   3. Returns raw cosine `similarity` + `is_match` (against threshold) + best pair + full pair matrix.
+
+--------------------------------------------------------------------------------
+PIPELINE 6: INVESTIGATION CASE WORKSPACE (src/api/investigations.rs)
+--------------------------------------------------------------------------------
+1. Case Management: Create/list/update/delete `investigations` + link/unlink `persons` + upload `investigation_documents` + `investigation_notes`.
+2. Batch Evidence Analysis (POST /api/v1/investigations/:id/analyze):
+   - Saves uploaded photo/video as investigation media.
+   - Runs FacePipeline / video streaming.
+   - Searches Qdrant per detected face; matches link/upsert into `investigation_persons`.
+   - Unmatched faces are either auto-approved (new person + face + Qdrant upsert) or returned as `staging_id` for manual approval.
+3. Approval: POST /api/v1/investigations/:id/approve commits approved unknown clusters/faces to DB + Qdrant + links to the case.
+
+--------------------------------------------------------------------------------
+PIPELINE 7: QDRANT INDEX, CENTROIDS & RESCAN (vector_qdrant.rs & admin.rs)
+--------------------------------------------------------------------------------
+1. Storage Layout: Single Qdrant collection `face_embeddings` (512-D Cosine, HNSW m=16, ef=128, Int8 scalar quantization).
+   - Face points carry payload: { user_id, person_id, media_id }.
+   - Person centroid points carry payload: { user_id, person_id, is_centroid: true }.
+2. Background Rescan (POST /api/v1/admin/rescan-qdrant?only_stale=true):
+   - Queries PostgreSQL: `WHERE user_id = $1 AND model_version IS DISTINCT FROM $2`.
+   - Processes stored crops in parallel chunks of 4 via `FacePipeline::embed_crop_image()`.
+   - Upserts updated 512-D AdaFace vector into Qdrant and updates `faces.model_version = active_model` in PostgreSQL.
+   - Live status exposed at GET /api/v1/admin/rescan-qdrant/status (including `stale_count` and `model_version`).
+3. Recompute Centroids (POST /api/v1/admin/recompute-centroids):
+   - Reads all non-linked persons' face point IDs + quality scores, fetches vectors from Qdrant, computes quality-weighted L2-normalized mean, and upserts centroid point.
+
+--------------------------------------------------------------------------------
+PIPELINE 8: LIVE RTSP / CCTV SURVEILLANCE (src/cctv/mod.rs & src/api/ws.rs)
+--------------------------------------------------------------------------------
+1. Camera Config: Cameras stored in PostgreSQL with `rtsp_url`, `watchlist_id`, `is_active`.
+2. Stream Loop: Spawns FFmpeg reading RTSP at 2 FPS (`image2pipe` MJPEG) with `is_live_mode=true` (fast SCRFD + AdaFace).
+3. Matching: Searches Qdrant; filters matches by camera's `watchlist_id` members if configured.
+4. Alerting: Emits `AppEvent::CctvAlert` over Tokio broadcast channel -> `/api/v1/ws` WebSocket -> SurveillancePage.tsx.
+
+--------------------------------------------------------------------------------
+PIPELINE 9: WEB ARCHIVE / WIKIPEDIA SYNC (src/api/web_archive.rs)
+--------------------------------------------------------------------------------
+1. Background Wiki Sync: Polls `persons` where `wiki_sync_status = 'pending'`.
+2. Fetches Wikipedia summary/HTML + structured infobox facts.
+3. Safe Merge: Preserves existing non-empty `name`, `bio`, `about`, `location`, `occupation` (never overwrites curated dataset names).
+4. Downloads Wikimedia lead/article images, runs FacePipeline, verifies similarity against existing profile embeddings (if any), and attaches matching faces.
+
+--------------------------------------------------------------------------------
+PIPELINE 10: OSINT WEB INTELLIGENCE (src/osint/mod.rs, osint.rs, python_osint/)
+--------------------------------------------------------------------------------
+1. Investigation & Sources: Create OSINT investigation + add target URLs/usernames/keywords (validated by `validate_public_url()` against SSRF/private IPs).
+2. Permutation & Connectors: `python_osint/permutator.py` generates case/space/separator username combinations; `connectors/` (tier1, tier2, social, website) + `multi_engine.py` + `live_search.py` execute authorized lookups.
+3. Verification & Records: `verification.py` & `reverse_image.py` score/cluster normalized OSINT records stored in PostgreSQL `osint_*` tables.
+
+--------------------------------------------------------------------------------
+PIPELINE 11: AUTHENTICATION & ADMIN FACE LOGIN (src/api/auth.rs)
+--------------------------------------------------------------------------------
+1. Password Login: POST /api/v1/auth/login-password verifies Argon2/password hash and sets HttpOnly session cookie.
+2. Admin Face Login:
+   - POST /api/v1/auth/face/challenge issues single-use challenge token.
+   - POST /api/v1/auth/login-face verifies live multi-frame face capture against enrolled admin embeddings (`ADMIN_FACE_MATCH_THRESHOLD = 0.60`).
+
+--------------------------------------------------------------------------------
+PIPELINE 12: DATASET REFINEMENT, IMPORT & BENCHMARKING (scripts/)
+--------------------------------------------------------------------------------
+1. Refine Dataset (scripts/refine_cjp_dataset.py):
+   - Cleans placeholder strings (`None`, `None Reported`, etc.), deduplicates URLs, strips honorifics, links 99/99 CJP rows to Master_Person_UID -> *.cleaned.csv.
+2. Import Dataset (scripts/import_cjp_dataset.py):
+   - Preflight check (verifies API + `stale_count == 0`).
+   - Keys Master/CJP rows by Person_UID / Master_Person_UID, deduplicates by name + AdaFace `/api/v1/search/face`, uploads distinct face images, preserves all CSV columns in `bio` + `custom_fields`, and links to `ANTI - INDIA`, `CJP`, and `ANTI - HINDU`.
+3. Evaluate FMR/FNMR (scripts/evaluate_fmr_fnmr.py):
+   - Sends labeled pairs to POST /api/v1/search/compare with ThreadPoolExecutor, sweeps thresholds 0.35..0.65, outputs genuine/impostor means, FMR, FNMR, and statistical sufficiency flags.
+
+
+================================================================================
+3. FRONTEND PIPELINE-AWARE UI & DARK-MODE COMPONENTS (frontend/src/)
+================================================================================
+- Theme & Animations (styles/theme.css, index.css):
+  - Unified Dark Mode across sidebar, topbar, cards, modals, and inputs.
+  - Pure-CSS animations (`archive-reticle-pulse`, `archive-bar-fill`, `archive-auth-ring`, `pulse-dot`, `shimmer`) with `@media (prefers-reduced-motion: reduce)` fallbacks.
+- FaceDetectionOverlay.tsx & MatchPage.tsx:
+  - Renders SCRFD face boxes with `BLUR (GFPGAN)` (<45) / `SHARP` (>=45) tags and dashed YOLOv8-N whole-body `person_bbox` overlays.
+- FaceScanLoader.tsx:
+  - Dual-side live preview scanning (`SCRFD + YOLOv8-N` -> `GFPGAN + AdaFace` -> `Vector Search` / `Index & Save` / `Pair Matrix`).
+- RescanStatusBanner.tsx:
+  - Polls `/api/v1/admin/rescan-qdrant/status` using active `userId`; shows `Start Rescan Now` action when `stale > 0` and live progress bar while running.
+- InvestigationDetailPage.tsx:
+  - Collapsible `PRIORITY WATCHLIST ALERT` banner (`View All` / `Collapse List`), subject search + filter pills (`All`, `Watchlist`, `With Photo`, `Text-Only`), and 48-card pagination with lazy-loaded avatars.
+- PersonsPage.tsx & PersonDetailPage.tsx:
+  - Uniform `4/5` aspect-ratio grid cards, `WATCHLIST` badge, 3-line bio clamp, drag-to-merge, and per-face `model_version` badge + `/api/v1/faces/:id/reembed` action.
+- LoginPage.tsx, SurveillancePage.tsx, OsintPage.tsx, AddFacePage.tsx, DashboardPage.tsx:
+  - Admin face scan `.anim-auth-ring` + `>= 0.60` AdaFace threshold tooltip, `/api/v1/ws` CCTV alert stream, 19 OSINT tools with target-routed engine pills, staged `SHARP/BLUR` review, and live `stale_count` telemetry.
+
+
+================================================================================
+4. VERIFIED LIVE STATE (AS OF 2026-12-23)
+================================================================================
+- Active Models: `det_10g.onnx` (SCRFD), `adaface.onnx` (BGR), `gfpgan.onnx` (blur-gated), `yolov8n.onnx` (parallel).
+- Active Thresholds: `FACE_MATCH_THRESHOLD=0.36`, `quality_gate_blur=45.0`, `quality_gate_size=12`.
+- PostgreSQL `faces`: `40,454` rows, 100% `model_version = 'adaface'` (`stale_count = 0`).
+- Investigations: `ANTI - INDIA` (`944` subjects), `ANTI - HINDU` (`940` subjects), `CJP` (`95` subjects).
+================================================================================
+

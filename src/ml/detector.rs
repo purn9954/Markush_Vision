@@ -3,6 +3,7 @@ use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::error::{AppError, AppResult};
@@ -22,8 +23,10 @@ pub struct DetectConfig {
 }
 
 /// SCRFD (InsightFace `det_10g.onnx`) deep CNN face detector + 5-point landmark predictor.
+/// Uses a multi-session pool to avoid single-Mutex serialization under concurrent load.
 pub struct ScrfdDetector {
-    session: Mutex<Session>,
+    sessions: Vec<Mutex<Session>>,
+    next_idx: AtomicUsize,
     input_size: u32,
     default_cfg: DetectConfig,
 }
@@ -36,17 +39,23 @@ impl ScrfdDetector {
         nms_threshold: f32,
         min_face_size: u32,
     ) -> AppResult<Self> {
-        let session = Session::builder(env)
-            .map_err(|e| AppError::Ml(format!("ORT session builder error: {e}")))?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| AppError::Ml(format!("ORT optimization error: {e}")))?
-            .with_intra_threads(4)
-            .map_err(|e| AppError::Ml(format!("ORT threads error: {e}")))?
-            .commit_from_file(model_path)
-            .map_err(|e| AppError::Ml(format!("Failed to load SCRFD model {:?}: {e}", model_path)))?;
+        let pool_size = 4usize;
+        let mut sessions = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let session = Session::builder(env)
+                .map_err(|e| AppError::Ml(format!("ORT session builder error: {e}")))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| AppError::Ml(format!("ORT optimization error: {e}")))?
+                .with_intra_threads(2)
+                .map_err(|e| AppError::Ml(format!("ORT threads error: {e}")))?
+                .commit_from_file(model_path)
+                .map_err(|e| AppError::Ml(format!("Failed to load SCRFD model {:?}: {e}", model_path)))?;
+            sessions.push(Mutex::new(session));
+        }
 
         Ok(Self {
-            session: Mutex::new(session),
+            sessions,
+            next_idx: AtomicUsize::new(0),
             input_size: 640,
             default_cfg: DetectConfig {
                 conf_threshold,
@@ -54,6 +63,18 @@ impl ScrfdDetector {
                 min_face_size,
             },
         })
+    }
+
+    fn acquire_session(&self) -> AppResult<std::sync::MutexGuard<'_, Session>> {
+        for s in &self.sessions {
+            if let Ok(guard) = s.try_lock() {
+                return Ok(guard);
+            }
+        }
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
+        self.sessions[idx]
+            .lock()
+            .map_err(|_| AppError::Ml("Detector mutex poisoned".to_string()))
     }
 
     pub fn detect(&self, img: &DynamicImage) -> AppResult<Vec<FaceDetection>> {
@@ -70,22 +91,32 @@ impl ScrfdDetector {
         self.detect_with_crowd_mode(img, cfg, false)
     }
 
-    /// Detects faces with optional High-Recall Crowd Mode:
-    /// when `crowd_mode` is true and image > 900px, always runs the 2x2 overlapping tiled pass
-    /// even if pass 1 already found foreground faces, then merges via global NMS.
+    /// Detects faces with optional High-Recall Crowd Mode and Live Stream fast input size.
     pub fn detect_with_crowd_mode(
         &self,
         img: &DynamicImage,
         cfg: &DetectConfig,
         crowd_mode: bool,
     ) -> AppResult<Vec<FaceDetection>> {
+        self.detect_with_options(img, cfg, crowd_mode, false)
+    }
+
+    /// Detects faces with dynamic input sizing (`384x384` for `is_live_mode`, `640x640` otherwise).
+    pub fn detect_with_options(
+        &self,
+        img: &DynamicImage,
+        cfg: &DetectConfig,
+        crowd_mode: bool,
+        is_live_mode: bool,
+    ) -> AppResult<Vec<FaceDetection>> {
         let (orig_w, orig_h) = img.dimensions();
         if orig_w == 0 || orig_h == 0 {
             return Ok(vec![]);
         }
 
-        let pass1 = self.run_single_pass(img, cfg)?;
-        if (!crowd_mode && !pass1.is_empty()) || (orig_w <= 900 && orig_h <= 900) {
+        let dynamic_size = if is_live_mode { 384 } else { self.input_size };
+        let pass1 = self.run_single_pass(img, cfg, dynamic_size)?;
+        if is_live_mode || (!crowd_mode && !pass1.is_empty()) || (orig_w <= 900 && orig_h <= 900) {
             return Ok(pass1);
         }
 
@@ -104,7 +135,7 @@ impl ScrfdDetector {
             let cw = tile_w.min(orig_w - ox).max(1);
             let ch = tile_h.min(orig_h - oy).max(1);
             let tile = img.crop_imm(ox, oy, cw, ch);
-            let mut tile_faces = self.run_single_pass(&tile, cfg)?;
+            let mut tile_faces = self.run_single_pass(&tile, cfg, self.input_size)?;
             for f in &mut tile_faces {
                 f.bbox[0] += ox as f32;
                 f.bbox[1] += oy as f32;
@@ -125,21 +156,27 @@ impl ScrfdDetector {
         &self,
         img: &DynamicImage,
         cfg: &DetectConfig,
+        input_size: u32,
     ) -> AppResult<Vec<FaceDetection>> {
         let (orig_w, orig_h) = img.dimensions();
         if orig_w == 0 || orig_h == 0 {
             return Ok(vec![]);
         }
 
-        // Letterbox resize preserving aspect ratio with CatmullRom for crisp facial edges
-        let target = self.input_size as f32;
+        // Letterbox resize preserving aspect ratio
+        let target = input_size as f32;
         let scale = (target / orig_w as f32).min(target / orig_h as f32);
         let new_w = (orig_w as f32 * scale).round().max(1.0) as u32;
         let new_h = (orig_h as f32 * scale).round().max(1.0) as u32;
 
-        let resized = img.resize_exact(new_w, new_h, FilterType::CatmullRom).to_rgb8();
+        let filter = if input_size < self.input_size {
+            FilterType::Triangle
+        } else {
+            FilterType::CatmullRom
+        };
+        let resized = img.resize_exact(new_w, new_h, filter).to_rgb8();
 
-        let sz = self.input_size as usize;
+        let sz = input_size as usize;
         let plane = sz * sz;
         let mut input = vec![0.0f32; 3 * plane];
         for y in 0..new_h as usize {
@@ -155,10 +192,7 @@ impl ScrfdDetector {
         let input_tensor = Tensor::from_array(([1usize, 3, sz, sz], input))
             .map_err(|e| AppError::Ml(format!("Tensor creation failed: {e}")))?;
 
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| AppError::Ml("Detector mutex poisoned".to_string()))?;
+        let mut session = self.acquire_session()?;
 
         let outputs = session
             .run(ort::inputs![input_tensor])
@@ -180,8 +214,8 @@ impl ScrfdDetector {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| AppError::Ml(format!("Extract kps failed: {e}")))?;
 
-            let feat_w = self.input_size as usize / stride;
-            let feat_h = self.input_size as usize / stride;
+            let feat_w = sz / stride;
+            let feat_h = sz / stride;
 
             for y in 0..feat_h {
                 for x in 0..feat_w {

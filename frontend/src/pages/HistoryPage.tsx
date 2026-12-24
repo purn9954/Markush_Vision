@@ -128,7 +128,7 @@ export function HistoryPage({ userId }: { userId: string }) {
   }
 
   return (
-    <div>
+    <div className="archive-scope">
       <ConfirmDialog
         open={confirmClear !== null}
         title={confirmClear === "matches" ? "Clear Match History?" : "Clear Search History?"}

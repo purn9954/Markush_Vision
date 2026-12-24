@@ -26,6 +26,7 @@ import {
 } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EmptyState } from "../components/EmptyState";
+import { FaceScanLoader } from "../components/FaceScanLoader";
 import { useUi } from "../components/ToastContext";
 import { VideoFaceOverlayPlayer } from "../components/VideoFaceOverlayPlayer";
 import { downloadInvestigationPdf } from "../utils/pdfInvestigation";
@@ -114,9 +115,20 @@ export function InvestigationDetailPage({ userId }: Props) {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<TabKey>("analyze");
   const [exportingPdf, setExportingPdf] = useState(false);
+  const [watchlistExpanded, setWatchlistExpanded] = useState(false);
+  const [subjectQuery, setSubjectQuery] = useState("");
+  const [subjectFilter, setSubjectFilter] = useState<"all" | "watchlist" | "with_photo" | "text_only">("all");
+  const [subjectsLimit, setSubjectsLimit] = useState(48);
 
   // Media Analysis State
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [showAllSelectedFiles, setShowAllSelectedFiles] = useState(false);
+  const [analyzeBatchProgress, setAnalyzeBatchProgress] = useState<{
+    done: number;
+    total: number;
+    file: string;
+    previewUrl?: string | null;
+  } | null>(null);
   const [scanMode, setScanMode] = useState<"selected" | "scan_only" | "auto">("selected");
   const [analyzing, setAnalyzing] = useState(false);
   const [matchedResults, setMatchedResults] = useState<
@@ -258,14 +270,53 @@ export function InvestigationDetailPage({ userId }: Props) {
     }
     setAnalyzing(true);
     setGlobalLoading(true);
+    setAnalyzeBatchProgress({ done: 0, total: selectedFiles.length, file: selectedFiles[0]?.name ?? "" });
     try {
-      const res = await analyzeInvestigationMedia(
-        userId,
-        id,
-        selectedFiles,
-        scanMode === "auto",
-        scanMode === "scan_only"
-      );
+      const chunkSize = Math.min(10, selectedFiles.length);
+      const allMatched: Array<{ person: PersonRecord; similarity: number; source_filename: string; crop_path: string }> = [];
+      const allAutoCreated: Array<{ person: PersonRecord; source_filename: string; crop_path: string }> = [];
+      let lastRes: Awaited<ReturnType<typeof analyzeInvestigationMedia>> | null = null;
+      let failedChunks = 0;
+
+      for (let i = 0; i < selectedFiles.length; i += chunkSize) {
+        const chunk = selectedFiles.slice(i, i + chunkSize);
+        const firstImg = chunk.find((f) => f.type.startsWith("image/"));
+        setAnalyzeBatchProgress({
+          done: i,
+          total: selectedFiles.length,
+          file: chunk[0]?.name ?? "",
+          previewUrl: firstImg ? URL.createObjectURL(firstImg) : null,
+        });
+        try {
+          const chunkRes = await analyzeInvestigationMedia(
+            userId,
+            id,
+            chunk,
+            scanMode === "auto",
+            scanMode === "scan_only"
+          );
+          allMatched.push(...chunkRes.matched);
+          allAutoCreated.push(...chunkRes.auto_created);
+          lastRes = chunkRes;
+        } catch {
+          failedChunks += 1;
+        }
+        setAnalyzeBatchProgress({
+          done: Math.min(selectedFiles.length, i + chunk.length),
+          total: selectedFiles.length,
+          file: chunk[chunk.length - 1]?.name ?? "",
+        });
+      }
+
+      if (failedChunks > 0) {
+        notify(`${failedChunks} batch chunk(s) failed; remaining results were preserved.`, "info");
+      }
+      if (!lastRes) return;
+      const res = {
+        ...lastRes,
+        matched: allMatched,
+        auto_created: allAutoCreated,
+      };
       setMatchedResults(res.matched);
       setAutoCreatedResults(res.auto_created);
       setStagingId(res.staging_id);
@@ -297,6 +348,7 @@ export function InvestigationDetailPage({ userId }: Props) {
       });
       setClusterSelections(initialClusterSelections);
       setSelectedFiles([]);
+      setShowAllSelectedFiles(false);
       await loadDetail();
       notify(
         `Analysis complete: ${res.matched.length} matched, ${res.auto_created.length} auto-created, ${res.unmatched_staged.length} unmatched (${clusters.length} subject cluster(s)).`,
@@ -306,6 +358,7 @@ export function InvestigationDetailPage({ userId }: Props) {
       notify(err instanceof Error ? err.message : "Media analysis failed", "err");
     } finally {
       setAnalyzing(false);
+      setAnalyzeBatchProgress(null);
       setGlobalLoading(false);
     }
   };
@@ -789,6 +842,23 @@ export function InvestigationDetailPage({ userId }: Props) {
     return Array.from(map.values());
   }, [persons, matchedResults]);
 
+  const filteredSubjects = useMemo(() => {
+    const q = subjectQuery.trim().toLowerCase();
+    return persons.filter((p) => {
+      if (subjectFilter === "watchlist" && !p.is_watchlist) return false;
+      if (subjectFilter === "with_photo" && !p.primary_face_path) return false;
+      if (subjectFilter === "text_only" && Boolean(p.primary_face_path)) return false;
+      if (!q) return true;
+      return (
+        (p.name || "").toLowerCase().includes(q) ||
+        (p.occupation || "").toLowerCase().includes(q) ||
+        (p.location || "").toLowerCase().includes(q) ||
+        (p.note || "").toLowerCase().includes(q) ||
+        (p.watchlist_reason || "").toLowerCase().includes(q)
+      );
+    });
+  }, [persons, subjectQuery, subjectFilter]);
+
   // Chart calculations (strictly real counts)
   const matchedCount = persons.filter((p) => p.match_status === "matched").length;
   const createdOrManualCount = persons.length - matchedCount;
@@ -848,7 +918,7 @@ export function InvestigationDetailPage({ userId }: Props) {
   const svgHeight = Math.max(540, ...allDiagramNodes.map((n) => n.y + 80));
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
+    <div className="archive-scope" style={{ display: "flex", flexDirection: "column", gap: "18px" }}>
       {/* Watchlist Alert Banner */}
       {watchlistSubjects.length > 0 && (
         <div
@@ -858,39 +928,100 @@ export function InvestigationDetailPage({ userId }: Props) {
             borderRadius: "4px",
             padding: "12px 16px",
             display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
+            flexDirection: "column",
             gap: "10px",
           }}
         >
-          <div>
-            <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "12px", color: "#FF5263", fontWeight: 700 }}>
-              PRIORITY WATCHLIST ALERT ({watchlistSubjects.length} SUBJECT{watchlistSubjects.length > 1 ? "S" : ""})
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "10px" }}>
+            <div style={{ flex: 1, minWidth: 240 }}>
+              <div style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "12px", color: "#FF5263", fontWeight: 700 }}>
+                PRIORITY WATCHLIST ALERT ({watchlistSubjects.length} SUBJECT{watchlistSubjects.length > 1 ? "S" : ""})
+              </div>
+              <div style={{ fontSize: "12px", color: "#E6EDF3", marginTop: "3px" }}>
+                {watchlistSubjects
+                  .slice(0, 4)
+                  .map((w) => w.name)
+                  .join(" • ")}
+                {watchlistSubjects.length > 4 && (
+                  <span style={{ color: "#8A9BB0" }}> • +{watchlistSubjects.length - 4} more</span>
+                )}
+              </div>
             </div>
-            <div style={{ fontSize: "12px", color: "#E6EDF3", marginTop: "3px" }}>
-              {watchlistSubjects.map((w) => `${w.name}${w.reason ? ` (${w.reason})` : ""}`).join(" • ")}
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+              {watchlistSubjects.slice(0, 2).map((w) => (
+                <Link
+                  key={w.personId}
+                  to={`/persons/${w.personId}`}
+                  style={{
+                    padding: "5px 10px",
+                    borderRadius: "4px",
+                    border: "1px solid #FF5263",
+                    color: "#FF5263",
+                    fontSize: "11px",
+                    fontFamily: "'JetBrains Mono', monospace",
+                    textDecoration: "none",
+                  }}
+                >
+                  Inspect {w.name} →
+                </Link>
+              ))}
+              {watchlistSubjects.length > 2 && (
+                <button
+                  type="button"
+                  onClick={() => setWatchlistExpanded((v) => !v)}
+                  style={{
+                    padding: "5px 10px",
+                    borderRadius: "4px",
+                    border: "1px solid rgba(255, 82, 99, 0.55)",
+                    background: "rgba(255, 82, 99, 0.14)",
+                    color: "#FF5263",
+                    fontSize: "11px",
+                    fontFamily: "'JetBrains Mono', monospace",
+                    cursor: "pointer",
+                  }}
+                >
+                  {watchlistExpanded ? "Collapse List" : `View All (${watchlistSubjects.length})`}
+                </button>
+              )}
             </div>
           </div>
-          <div style={{ display: "flex", gap: "8px" }}>
-            {watchlistSubjects.map((w) => (
-              <Link
-                key={w.personId}
-                to={`/persons/${w.personId}`}
-                style={{
-                  padding: "5px 10px",
-                  borderRadius: "4px",
-                  border: "1px solid #FF5263",
-                  color: "#FF5263",
-                  fontSize: "11px",
-                  fontFamily: "'JetBrains Mono', monospace",
-                  textDecoration: "none",
-                }}
-              >
-                Inspect {w.name} →
-              </Link>
-            ))}
-          </div>
+
+          {watchlistExpanded && (
+            <div
+              style={{
+                maxHeight: "240px",
+                overflowY: "auto",
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))",
+                gap: "6px",
+                paddingTop: "8px",
+                borderTop: "1px solid rgba(255, 82, 99, 0.25)",
+              }}
+            >
+              {watchlistSubjects.map((w) => (
+                <Link
+                  key={w.personId}
+                  to={`/persons/${w.personId}`}
+                  style={{
+                    padding: "6px 8px",
+                    borderRadius: "4px",
+                    border: "1px solid rgba(255, 82, 99, 0.35)",
+                    background: "#080B0F",
+                    color: "#E6EDF3",
+                    fontSize: "11px",
+                    textDecoration: "none",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                  title={w.reason ? `${w.name} — ${w.reason}` : w.name}
+                >
+                  <strong style={{ color: "#FF5263" }}>{w.name}</strong>
+                  {w.reason ? <span style={{ color: "#8A9BB0" }}> · {w.reason}</span> : null}
+                </Link>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -1206,9 +1337,19 @@ export function InvestigationDetailPage({ userId }: Props) {
               </div>
             </div>
 
+            {analyzing && (
+              <FaceScanLoader
+                previewUrl={analyzeBatchProgress?.previewUrl ?? null}
+                mode="investigate"
+                activeFilename={analyzeBatchProgress?.file || selectedFiles[0]?.name}
+                currentFileIndex={analyzeBatchProgress?.done}
+                totalFiles={analyzeBatchProgress?.total ?? selectedFiles.length}
+              />
+            )}
+
             {selectedFiles.length > 0 && (
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                {selectedFiles.map((f, i) => (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                {(showAllSelectedFiles ? selectedFiles : selectedFiles.slice(0, 12)).map((f, i) => (
                   <span
                     key={`${f.name}-${i}`}
                     style={{
@@ -1224,6 +1365,45 @@ export function InvestigationDetailPage({ userId }: Props) {
                     {f.name}
                   </span>
                 ))}
+                {selectedFiles.length > 12 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllSelectedFiles((v) => !v)}
+                    style={{
+                      fontFamily: "'JetBrains Mono', monospace",
+                      fontSize: "11px",
+                      padding: "4px 10px",
+                      borderRadius: "4px",
+                      background: "rgba(0, 200, 255, 0.12)",
+                      border: "1px solid rgba(0, 200, 255, 0.35)",
+                      color: "#00C8FF",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {showAllSelectedFiles
+                      ? "Collapse list"
+                      : `+${selectedFiles.length - 12} more (${selectedFiles.length} total) · Show all`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedFiles([]);
+                    setShowAllSelectedFiles(false);
+                  }}
+                  style={{
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: "11px",
+                    padding: "4px 8px",
+                    borderRadius: "4px",
+                    background: "rgba(255, 82, 99, 0.1)",
+                    border: "1px solid rgba(255, 82, 99, 0.35)",
+                    color: "#FF5263",
+                    cursor: "pointer",
+                  }}
+                >
+                  Clear ({selectedFiles.length})
+                </button>
               </div>
             )}
           </div>
@@ -1868,14 +2048,64 @@ export function InvestigationDetailPage({ userId }: Props) {
               </button>
             </div>
 
+            {persons.length > 0 && (
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+                <input
+                  className="input"
+                  type="text"
+                  value={subjectQuery}
+                  onChange={(e) => {
+                    setSubjectQuery(e.target.value);
+                    setSubjectsLimit(48);
+                  }}
+                  placeholder={`Filter ${persons.length} subjects by name, location, occupation, or note...`}
+                  style={{ flex: "1 1 240px", minHeight: "34px", fontSize: "12px" }}
+                />
+                {(["all", "watchlist", "with_photo", "text_only"] as const).map((fKey) => (
+                  <button
+                    key={fKey}
+                    type="button"
+                    onClick={() => {
+                      setSubjectFilter(fKey);
+                      setSubjectsLimit(48);
+                    }}
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: "4px",
+                      border: subjectFilter === fKey ? "1px solid #00C8FF" : "1px solid #263443",
+                      background: subjectFilter === fKey ? "rgba(0, 200, 255, 0.14)" : "#080B0F",
+                      color: subjectFilter === fKey ? "#00C8FF" : "#8A9BB0",
+                      fontSize: "11px",
+                      fontFamily: "'JetBrains Mono', monospace",
+                      cursor: "pointer",
+                    }}
+                  >
+                    {fKey === "all"
+                      ? `All (${persons.length})`
+                      : fKey === "watchlist"
+                      ? "Watchlist"
+                      : fKey === "with_photo"
+                      ? "With Photo"
+                      : "Text-Only"}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {persons.length === 0 ? (
               <EmptyState
                 title="No subjects linked yet"
                 description="Run a batch photo/video intelligence scan above or link an existing person profile from the database."
               />
+            ) : filteredSubjects.length === 0 ? (
+              <EmptyState
+                title="No matching subjects"
+                description="Clear the search query or switch the subject filter."
+              />
             ) : (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 290px), 1fr))", gap: "12px" }}>
-                {persons.map((p) => (
+              <>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 290px), 1fr))", gap: "12px" }}>
+                  {filteredSubjects.slice(0, subjectsLimit).map((p) => (
                   <div
                     key={p.id}
                     style={{
@@ -1893,6 +2123,7 @@ export function InvestigationDetailPage({ userId }: Props) {
                         <img
                           src={storageUrl(p.primary_face_path)}
                           alt={p.name ?? "Subject"}
+                          loading="lazy"
                           style={{
                             width: "58px",
                             height: "58px",
@@ -1987,7 +2218,19 @@ export function InvestigationDetailPage({ userId }: Props) {
                     </div>
                   </div>
                 ))}
-              </div>
+                </div>
+                {filteredSubjects.length > subjectsLimit && (
+                  <div style={{ display: "flex", justifyContent: "center", paddingTop: "8px" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setSubjectsLimit((n) => n + 48)}
+                    >
+                      Load 48 More (Showing {Math.min(subjectsLimit, filteredSubjects.length)} / {filteredSubjects.length})
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>

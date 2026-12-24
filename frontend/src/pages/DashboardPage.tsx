@@ -1,24 +1,40 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { DashboardStats, PersonRecord, getDashboardStats, listPersons, storageUrl } from "../api";
+import { DashboardStats, PersonRecord, getDashboardStats, listPinnedPersons, storageUrl } from "../api";
 import { SkeletonGrid } from "../components/SkeletonGrid";
+import { MAX_PINNED_PROFILES } from "../utils/pinnedProfiles";
 
 export function DashboardPage({ userId }: { userId: string }) {
   const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [recentPersons, setRecentPersons] = useState<PersonRecord[]>([]);
+  const [pinnedPersons, setPinnedPersons] = useState<PersonRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [staleCount, setStaleCount] = useState<number | null>(null);
+  const [modelVersion, setModelVersion] = useState<string>("adaface");
   const [facesPerSec, setFacesPerSec] = useState<number>(0);
   const prevSampleRef = useRef<{ faces: number; ts: number } | null>(null);
 
   const fetchDashboard = (cancelledRef?: { current: boolean }) => {
     setLoading(true);
     setLoadError(null);
-    Promise.all([getDashboardStats(userId), listPersons(userId, undefined, 6, 0)])
-      .then(([s, p]) => {
+    Promise.all([
+      getDashboardStats(userId),
+      listPinnedPersons(userId),
+      fetch("/api/v1/admin/rescan-qdrant/status", {
+        headers: { "X-User-Id": userId || "user_1" },
+        credentials: "include",
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ])
+      .then(([s, pinned, rescanRes]) => {
         if (cancelledRef?.current) return;
         setStats(s);
-        setRecentPersons(p);
+        setPinnedPersons(pinned.persons);
+        if (rescanRes) {
+          if (typeof rescanRes.stale_count === "number") setStaleCount(rescanRes.stale_count);
+          if (rescanRes.model_version) setModelVersion(rescanRes.model_version);
+        }
         prevSampleRef.current = { faces: s.total_faces, ts: Date.now() };
       })
       .catch((err) => {
@@ -52,10 +68,7 @@ export function DashboardPage({ userId }: { userId: string }) {
       if (inFlight || document.hidden) return;
       inFlight = true;
       try {
-        const [s, p] = await Promise.all([
-          getDashboardStats(userId),
-          listPersons(userId, undefined, 6, 0),
-        ]);
+        const s = await getDashboardStats(userId);
         const now = Date.now();
         if (prevSampleRef.current) {
           const dt = (now - prevSampleRef.current.ts) / 1000;
@@ -66,7 +79,6 @@ export function DashboardPage({ userId }: { userId: string }) {
         }
         prevSampleRef.current = { faces: s.total_faces, ts: now };
         setStats(s);
-        setRecentPersons(p);
       } catch {
         // ignore transient poll errors
       } finally {
@@ -83,7 +95,7 @@ export function DashboardPage({ userId }: { userId: string }) {
       : 0;
 
   return (
-    <div>
+    <div className="archive-scope">
       <h2 style={{ marginTop: 0 }}>Dashboard</h2>
 
       {loadError && (
@@ -158,6 +170,29 @@ export function DashboardPage({ userId }: { userId: string }) {
               : `${stats.media_completed.toLocaleString()} / ${stats.media_total.toLocaleString()}`}
           </div>
         </div>
+        <div className="stat-card">
+          <div style={{ color: "var(--muted)", fontSize: "0.82rem" }}>
+            Stale Vectors ({modelVersion})
+          </div>
+          <div
+            className="stat-value"
+            style={{
+              color:
+                staleCount === null
+                  ? undefined
+                  : staleCount > 0
+                  ? "#FBBF24"
+                  : "#34D399",
+            }}
+          >
+            {staleCount === null ? "…" : staleCount.toLocaleString()}
+          </div>
+          {staleCount !== null && staleCount > 0 && (
+            <Link to="/settings" style={{ fontSize: "0.75rem", color: "#60A5FA" }}>
+              Rescan in Settings →
+            </Link>
+          )}
+        </div>
       </div>
 
       <div className="card">
@@ -182,21 +217,26 @@ export function DashboardPage({ userId }: { userId: string }) {
       </div>
 
       <div className="card">
-        <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 14 }}>
-          <h3 style={{ margin: 0 }}>Recent Person Profiles</h3>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14, gap: 10, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <h3 style={{ margin: 0 }}>Profiles</h3>
+            <span className="badge">
+              {pinnedPersons.length} / {MAX_PINNED_PROFILES}
+            </span>
+          </div>
           <Link to="/persons" style={{ color: "var(--accent)", fontSize: "0.9rem" }}>
-            View all →
+            Browse all profiles →
           </Link>
         </div>
         {loading ? (
-          <SkeletonGrid count={6} />
-        ) : recentPersons.length === 0 ? (
-          <div style={{ color: "var(--muted)" }}>
-            No profiles yet. Upload an image or video in Add Face to get started.
+          <SkeletonGrid count={3} />
+        ) : pinnedPersons.length === 0 ? (
+          <div style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
+            No pinned profiles yet. Open any Person Profile and click <strong>Pin to Dashboard</strong> (max {MAX_PINNED_PROFILES} allowed).
           </div>
         ) : (
           <div className="grid">
-            {recentPersons.map((p) => (
+            {pinnedPersons.map((p) => (
               <Link key={p.id} to={`/persons/${p.id}`} className="person-card">
                 {p.primary_face_path ? (
                   <img src={storageUrl(p.primary_face_path)} alt={p.name ?? "Unknown"} />
@@ -206,6 +246,19 @@ export function DashboardPage({ userId }: { userId: string }) {
                 <div className="person-meta">
                   <div className="person-name">{p.name ?? "Unnamed Person"}</div>
                   <div className="person-sub">{p.face_count} appearances</div>
+                  {p.is_watchlist && (
+                    <div
+                      className="mono"
+                      style={{
+                        marginTop: 4,
+                        fontSize: "0.66rem",
+                        color: "#FF5263",
+                        fontWeight: 700,
+                      }}
+                    >
+                      WATCHLIST
+                    </div>
+                  )}
                 </div>
               </Link>
             ))}

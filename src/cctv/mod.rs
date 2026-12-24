@@ -1,0 +1,349 @@
+use std::collections::{HashMap, HashSet};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sqlx::FromRow;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::db::{PostgresRepo, VectorRepo};
+use crate::ml::{FacePipeline, PipelineOptions};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type")]
+pub enum AppEvent {
+    #[serde(rename = "CCTV_ALERT")]
+    CctvAlert {
+        camera_id: Uuid,
+        camera_name: String,
+        person_id: Uuid,
+        matched_person: String,
+        similarity: f32,
+        snapshot_url: String,
+        timestamp: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct CameraRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub rtsp_url: String,
+    pub name: String,
+    pub hls_url: Option<String>,
+    pub watchlist_id: Option<Uuid>,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct WatchlistRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub struct CctvManager {
+    pg: PostgresRepo,
+    qdrant: VectorRepo,
+    ml: Arc<FacePipeline>,
+    event_tx: broadcast::Sender<AppEvent>,
+    tasks: Arc<Mutex<HashMap<Uuid, JoinHandle<()>>>>,
+    snapshots: Arc<RwLock<HashMap<Uuid, Vec<u8>>>>,
+}
+
+impl CctvManager {
+    pub fn new(pg: PostgresRepo, qdrant: VectorRepo, ml: Arc<FacePipeline>) -> Self {
+        let (event_tx, _) = broadcast::channel(256);
+        Self {
+            pg,
+            qdrant,
+            ml,
+            event_tx,
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            snapshots: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub async fn get_snapshot(&self, camera_id: Uuid) -> Option<Vec<u8>> {
+        self.snapshots.read().await.get(&camera_id).cloned()
+    }
+
+    /// Synchronize running RTSP tasks with `cameras WHERE is_active = TRUE`.
+    pub async fn sync_active_cameras(&self) {
+        let active_cams: Vec<CameraRecord> = match sqlx::query_as(
+            "SELECT id, user_id, rtsp_url, name, hls_url, watchlist_id, is_active, created_at, updated_at FROM cameras WHERE is_active = TRUE",
+        )
+        .fetch_all(self.pg.pool())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("Failed to query active cameras: {}", e);
+                return;
+            }
+        };
+
+        let active_ids: HashSet<Uuid> = active_cams.iter().map(|c| c.id).collect();
+        let mut tasks = self.tasks.lock().await;
+
+        // Stop cameras that are no longer active
+        let to_stop: Vec<Uuid> = tasks
+            .keys()
+            .copied()
+            .filter(|id| !active_ids.contains(id))
+            .collect();
+        for id in to_stop {
+            if let Some(handle) = tasks.remove(&id) {
+                handle.abort();
+                tracing::info!(camera_id = %id, "Stopped inactive RTSP camera worker");
+            }
+        }
+
+        // Start newly active cameras
+        for cam in active_cams {
+            if tasks.contains_key(&cam.id) {
+                continue;
+            }
+            let mgr = self.clone();
+            let cam_id = cam.id;
+            let handle = tokio::spawn(async move {
+                mgr.run_camera_loop(cam).await;
+            });
+            tasks.insert(cam_id, handle);
+            tracing::info!(camera_id = %cam_id, "Started RTSP camera worker");
+        }
+    }
+
+    pub async fn stop_camera(&self, camera_id: Uuid) {
+        let mut tasks = self.tasks.lock().await;
+        if let Some(handle) = tasks.remove(&camera_id) {
+            handle.abort();
+        }
+        self.snapshots.write().await.remove(&camera_id);
+    }
+
+    async fn run_camera_loop(self, cam: CameraRecord) {
+        let mut backoff_secs = 2u64;
+        loop {
+            let still_active: bool = sqlx::query_scalar(
+                "SELECT is_active FROM cameras WHERE id = $1",
+            )
+            .bind(cam.id)
+            .fetch_optional(self.pg.pool())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+
+            if !still_active {
+                break;
+            }
+
+            match self.stream_rtsp_once(&cam).await {
+                Ok(()) => {
+                    backoff_secs = 2;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        camera_id = %cam.id,
+                        camera_name = %cam.name,
+                        "RTSP stream ended/errored: {}; retrying in {}s",
+                        err,
+                        backoff_secs
+                    );
+                }
+            }
+
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(15);
+        }
+    }
+
+    async fn stream_rtsp_once(&self, cam: &CameraRecord) -> Result<(), String> {
+        let mut child = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-i",
+                &cam.rtsp_url,
+                "-vf",
+                "fps=2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "5",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("Failed to spawn ffmpeg for RTSP: {e}"))?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Missing ffmpeg stdout".to_string())?;
+
+        let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+        let mut chunk = [0u8; 16 * 1024];
+        let mut last_processed = Instant::now() - Duration::from_millis(500);
+        let mut last_alert_per_person: HashMap<Uuid, Instant> = HashMap::new();
+
+        loop {
+            let n = stdout
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("RTSP stdout read error: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+
+            // Extract complete JPEG frames (SOI 0xFF 0xD8 .. EOI 0xFF 0xD9) from memory
+            while let Some((start, end)) = find_jpeg_bounds(&buf) {
+                let jpeg_bytes = buf[start..=end].to_vec();
+                buf.drain(..=end);
+
+                // Keep latest snapshot in RAM regardless of cadence
+                self.snapshots.write().await.insert(cam.id, jpeg_bytes.clone());
+
+                if last_processed.elapsed() < Duration::from_millis(500) {
+                    continue;
+                }
+                last_processed = Instant::now();
+
+                // Offload decoding + SCRFD + ArcFace to blocking thread pool (is_live_mode=true)
+                let ml = Arc::clone(&self.ml);
+                let extracted = tokio::task::spawn_blocking(move || {
+                    let img = image::load_from_memory(&jpeg_bytes)
+                        .map_err(|e| format!("JPEG decode error: {e}"))?;
+                    ml.process_image_full(
+                        &img,
+                        None,
+                        PipelineOptions {
+                            crowd_mode: false,
+                            is_live_mode: true,
+                        },
+                    )
+                    .map_err(|e| format!("ML pipeline error: {e}"))
+                })
+                .await
+                .map_err(|e| format!("Join error: {e}"))?;
+
+                let faces = match extracted {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                if faces.is_empty() {
+                    continue;
+                }
+
+                // Load watchlist filter
+                let watchlist_ids: HashSet<Uuid> = if let Some(wl_id) = cam.watchlist_id {
+                    sqlx::query_scalar(
+                        "SELECT person_id FROM watchlist_members WHERE watchlist_id = $1",
+                    )
+                    .bind(wl_id)
+                    .fetch_all(self.pg.pool())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+                } else {
+                    sqlx::query_scalar(
+                        r#"
+                        SELECT DISTINCT wm.person_id
+                        FROM watchlist_members wm
+                        JOIN watchlists w ON w.id = wm.watchlist_id
+                        WHERE w.user_id = $1
+                        "#,
+                    )
+                    .bind(cam.user_id)
+                    .fetch_all(self.pg.pool())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+                };
+
+                for face in faces {
+                    let matches = self
+                        .qdrant
+                        .search_user_faces(cam.user_id, face.embedding, 10, 0.75)
+                        .await
+                        .unwrap_or_default();
+
+                    for m in matches {
+                        if m.similarity < 0.75 {
+                            continue;
+                        }
+                        if !watchlist_ids.is_empty() && !watchlist_ids.contains(&m.person_id) {
+                            continue;
+                        }
+                        // Cooldown 5s per person per camera so alert feed isn't flooded
+                        if let Some(prev) = last_alert_per_person.get(&m.person_id) {
+                            if prev.elapsed() < Duration::from_secs(5) {
+                                continue;
+                            }
+                        }
+                        last_alert_per_person.insert(m.person_id, Instant::now());
+
+                        let person_name: String = sqlx::query_scalar(
+                            "SELECT COALESCE(name, 'Unnamed Subject') FROM persons WHERE id = $1",
+                        )
+                        .bind(m.person_id)
+                        .fetch_optional(self.pg.pool())
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "Unnamed Subject".to_string());
+
+                        let _ = self.event_tx.send(AppEvent::CctvAlert {
+                            camera_id: cam.id,
+                            camera_name: cam.name.clone(),
+                            person_id: m.person_id,
+                            matched_person: person_name,
+                            similarity: m.similarity,
+                            snapshot_url: format!("/api/v1/cameras/{}/snapshot", cam.id),
+                            timestamp: Utc::now(),
+                        });
+                        break;
+                    }
+                }
+            }
+
+            if buf.len() > 8 * 1024 * 1024 {
+                buf.clear();
+            }
+        }
+
+        let _ = child.wait().await;
+        Ok(())
+    }
+}
+
+fn find_jpeg_bounds(buf: &[u8]) -> Option<(usize, usize)> {
+    let start = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
+    let rel_end = buf[start + 2..].windows(2).position(|w| w == [0xFF, 0xD9])?;
+    Some((start, start + 2 + rel_end + 1))
+}

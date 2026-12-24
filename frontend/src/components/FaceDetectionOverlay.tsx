@@ -2,7 +2,9 @@ import { useEffect, useState } from "react";
 
 export interface DetectedOverlayFace {
   bbox: [number, number, number, number];
+  person_bbox?: [number, number, number, number] | null;
   det_confidence: number;
+  blur_score?: number;
   matched?: boolean;
 }
 
@@ -178,30 +180,53 @@ export function FaceDetectionOverlay({
               const height = `${((y2 - y1) / dims.h) * 100}%`;
               const isActive = selectedIdx === idx;
               const isHovered = hoveredIdx === idx;
-              const label = `F-${String(idx + 1).padStart(2, "0")} · ${(face.det_confidence * 100).toFixed(0)}%`;
+              const blurTag =
+                typeof face.blur_score === "number"
+                  ? face.blur_score < 45
+                    ? " · BLUR (GFPGAN)"
+                    : " · SHARP"
+                  : "";
+              const label = `F-${String(idx + 1).padStart(2, "0")} · ${(face.det_confidence * 100).toFixed(0)}%${blurTag}`;
+              const pBox = face.person_bbox;
 
               return (
-                <div
-                  key={idx}
-                  className={`bbox-rect ${face.matched ? "matched" : ""} ${isActive ? "active" : ""}`}
-                  style={{ left, top, width, height }}
-                  onClick={() => onSelectFace(isActive ? null : idx)}
-                  onMouseEnter={() => setHoveredIdx(idx)}
-                  onMouseLeave={() => setHoveredIdx(null)}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={label}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onSelectFace(isActive ? null : idx);
-                    }
-                  }}
-                  title={label}
-                >
-                  {(showLabels || isActive || isHovered) && (
-                    <span className="bbox-label">{label}</span>
+                <div key={idx}>
+                  {pBox && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        left: `${(pBox[0] / dims.w) * 100}%`,
+                        top: `${(pBox[1] / dims.h) * 100}%`,
+                        width: `${((pBox[2] - pBox[0]) / dims.w) * 100}%`,
+                        height: `${((pBox[3] - pBox[1]) / dims.h) * 100}%`,
+                        border: "1.5px dashed rgba(56, 189, 248, 0.55)",
+                        borderRadius: 3,
+                        pointerEvents: "none",
+                      }}
+                    />
                   )}
+                  <div
+                    className={`bbox-rect ${face.matched ? "matched" : ""} ${isActive ? "active" : ""}`}
+                    style={{ left, top, width, height }}
+                    onClick={() => onSelectFace(isActive ? null : idx)}
+                    onMouseEnter={() => setHoveredIdx(idx)}
+                    onMouseLeave={() => setHoveredIdx(null)}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isActive}
+                    aria-label={label}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onSelectFace(isActive ? null : idx);
+                      }
+                    }}
+                    title={label}
+                  >
+                    {(showLabels || isActive || isHovered) && (
+                      <span className="bbox-label">{label}</span>
+                    )}
+                  </div>
                 </div>
               );
             })}

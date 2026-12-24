@@ -13,9 +13,9 @@ use uuid::Uuid;
 use crate::api::{resolve_user, AppState, StagedUpload};
 use crate::error::{AppError, AppResult};
 use crate::ml::detector::DetectConfig;
-use crate::ml::exif::{load_oriented_image, open_oriented_image};
-use crate::ml::ExtractedFace;
-use crate::video::{extract_frame_paths, upsert_best_video_track, VideoFaceTrack};
+use crate::ml::exif::load_oriented_image;
+use crate::ml::{ExtractedFace, PipelineOptions};
+use crate::video::process_video_streaming;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateInvestigationBody {
@@ -337,31 +337,22 @@ pub async fn analyze_investigation_media(
                 .tempfile()
                 .map_err(|e| AppError::Video(format!("Temp video error: {e}")))?;
             std::io::Write::write_all(&mut temp_video, &bytes)?;
-            let (_dir, frame_paths) = extract_frame_paths(temp_video.path(), sample_fps).await?;
-
-            let mut tracks: Vec<VideoFaceTrack> = Vec::new();
-            for (ts, fp) in frame_paths {
-                let ml = Arc::clone(&state.ml);
-                let cfg_clone = detect_cfg.clone();
-                let fp_clone = fp.clone();
-                let (w, h, faces) =
-                    tokio::task::spawn_blocking(move || -> AppResult<(u32, u32, Vec<ExtractedFace>)> {
-                        let img = open_oriented_image(&fp_clone)?;
-                        let (w, h) = (img.width(), img.height());
-                        let found = ml.process_image_with_options(&img, Some(&cfg_clone), crowd_mode)?;
-                        Ok((w, h, found))
-                    })
-                    .await
-                    .map_err(|e| AppError::Internal(e.into()))??;
-
-                if frame_dims.is_none() {
-                    frame_dims = Some((w, h));
-                }
-                for f in faces {
-                    upsert_best_video_track(&mut tracks, f, ts, &fp, dedup_threshold);
-                }
-            }
-            tracks
+            let stream_res = process_video_streaming(
+                temp_video.path(),
+                sample_fps,
+                Arc::clone(&state.ml),
+                detect_cfg.clone(),
+                dedup_threshold,
+                PipelineOptions {
+                    crowd_mode,
+                    is_live_mode: false,
+                },
+                false,
+            )
+            .await?;
+            frame_dims = stream_res.frame_dims;
+            stream_res
+                .tracks
                 .into_iter()
                 .map(|t| {
                     let mean_emb = t.track_mean_embedding();
@@ -440,6 +431,7 @@ pub async fn analyze_investigation_media(
                                 timestamp_ms,
                                 None,
                                 face.quality_score,
+                                state.ml.model_version(),
                             )
                             .await?;
                         crop_key
@@ -459,7 +451,9 @@ pub async fn analyze_investigation_media(
 
                     file_detections.push(json!({
                         "bbox": face.bbox,
+                        "person_bbox": face.person_bbox,
                         "det_confidence": face.confidence,
+                        "blur_score": face.blur_score,
                         "timestamp_ms": timestamp_ms,
                         "observations": observations,
                         "frame_width": frame_dims.map(|d| d.0),
@@ -512,6 +506,7 @@ pub async fn analyze_investigation_media(
                         timestamp_ms,
                         None,
                         face.quality_score,
+                        state.ml.model_version(),
                     )
                     .await?;
                 state
@@ -821,6 +816,7 @@ pub async fn approve_investigation_faces(
                     None,
                     None,
                     face.quality_score,
+                    state.ml.model_version(),
                 )
                 .await?;
         }

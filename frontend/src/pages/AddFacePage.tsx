@@ -60,6 +60,10 @@ export function AddFacePage({ userId }: { userId: string }) {
   const [importing, setImporting] = useState(false);
   const [summary, setSummary] = useState<MediaSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number; filename: string } | null>(null);
+  const [jobsPage, setJobsPage] = useState(1);
+  const JOBS_PAGE_SIZE = 20;
+  const cancelUploadRef = useRef(false);
 
   const refreshSummary = useCallback(async () => {
     try {
@@ -101,9 +105,15 @@ export function AddFacePage({ userId }: { userId: string }) {
       inFlight = true;
       try {
         const current = jobsRef.current;
+        const activeIds = new Set(
+          current
+            .filter((j) => j.status === "pending" || j.status === "processing")
+            .slice(0, 12)
+            .map((j) => j.id)
+        );
         const updated = await Promise.all(
           current.map(async (j) => {
-            if (j.status === "pending" || j.status === "processing") {
+            if (activeIds.has(j.id)) {
               try {
                 const next = await getMediaStatus(userId, j.id);
                 if (next.status === "completed") {
@@ -120,10 +130,11 @@ export function AddFacePage({ userId }: { userId: string }) {
           })
         );
         setJobs(updated);
+        await refreshSummary();
       } finally {
         inFlight = false;
       }
-    }, 2000);
+    }, 2500);
 
     return () => clearInterval(timer);
   }, [hasActiveJobs, userId, notify]);
@@ -157,44 +168,110 @@ export function AddFacePage({ userId }: { userId: string }) {
       setPreviewUrl(null);
     }
 
+    cancelUploadRef.current = false;
     setActiveTab("upload");
     setUploading(true);
     setGlobalLoading(true);
     setError(null);
+    setUploadProgress({ done: 0, total: fileArray.length, filename: fileArray[0]?.name ?? "" });
+
+    let processedCount = 0;
+    let failedCount = 0;
+    const isBulkBatch = fileArray.length > 10;
 
     try {
-      for (const file of fileArray) {
-        const isImage = file.type.startsWith("image/");
-        if (reviewBeforeSave && isImage) {
-          const previewImageUrl = URL.createObjectURL(file);
-          const staged = await previewMedia(userId, file);
-          if (staged.faces.length === 0) {
-            notify(`"${file.name}": 0 faces detected`, "info");
-          } else {
-            const initialDrafts: Record<number, FaceDraftDetails> = {};
-            staged.faces.forEach((f) => {
-              initialDrafts[f.index] = {
-                ...EMPTY_DRAFT,
-                name: f.matched_person?.name ?? "",
-              };
-            });
-            setStagedItems((prev) => [
-              {
-                ...staged,
-                previewImageUrl,
-                selected: staged.faces.map((f) => f.index),
-                focusedFaceIdx: 0,
-                drafts: initialDrafts,
-              },
-              ...prev,
-            ]);
-          }
-        } else {
-          const res = await uploadMedia(userId, file);
-          const initial = await getMediaStatus(userId, res.media_id);
-          setJobs((prev) => [initial, ...prev]);
-          notify(`Queued "${file.name}" for background processing`, "info");
+      if (isBulkBatch) {
+        // Bounded 4-worker concurrent background queue so 50..10,000+ files never freeze the UI or drop on 1 bad file
+        if (reviewBeforeSave) {
+          notify(`Batch of ${fileArray.length} files queued directly to background workers (4 concurrent).`, "info");
         }
+        let cursor = 0;
+        const workers = Array.from({ length: 4 }, async () => {
+          while (!cancelUploadRef.current) {
+            const idx = cursor++;
+            if (idx >= fileArray.length) break;
+            const file = fileArray[idx];
+            if (file.type.startsWith("image/")) {
+              setPreviewUrl(URL.createObjectURL(file));
+            }
+            try {
+              const res = await uploadMedia(userId, file);
+              const initial = await getMediaStatus(userId, res.media_id);
+              setJobs((prev) => [initial, ...prev].slice(0, 200));
+            } catch {
+              failedCount += 1;
+            } finally {
+              processedCount += 1;
+              if (processedCount % 5 === 0 || processedCount === fileArray.length) {
+                setUploadProgress({ done: processedCount, total: fileArray.length, filename: file.name });
+                void refreshSummary();
+              }
+            }
+          }
+        });
+        await Promise.all(workers);
+      } else {
+        for (let i = 0; i < fileArray.length; i += 1) {
+          if (cancelUploadRef.current) break;
+          const file = fileArray[i];
+          setUploadProgress({ done: i, total: fileArray.length, filename: file.name });
+          const isImage = file.type.startsWith("image/");
+          if (isImage) {
+            setPreviewUrl(URL.createObjectURL(file));
+          }
+          try {
+            if (reviewBeforeSave && isImage) {
+              const previewImageUrl = URL.createObjectURL(file);
+              const staged = await previewMedia(userId, file);
+              if (staged.faces.length === 0) {
+                if (fileArray.length <= 5) {
+                  notify(`"${file.name}": 0 faces detected`, "info");
+                }
+              } else {
+                const initialDrafts: Record<number, FaceDraftDetails> = {};
+                staged.faces.forEach((f) => {
+                  initialDrafts[f.index] = {
+                    ...EMPTY_DRAFT,
+                    name: f.matched_person?.name ?? "",
+                  };
+                });
+                setStagedItems((prev) => [
+                  {
+                    ...staged,
+                    previewImageUrl,
+                    selected: staged.faces.map((f) => f.index),
+                    focusedFaceIdx: 0,
+                    drafts: initialDrafts,
+                  },
+                  ...prev,
+                ]);
+              }
+            } else {
+              const res = await uploadMedia(userId, file);
+              const initial = await getMediaStatus(userId, res.media_id);
+              setJobs((prev) => [initial, ...prev].slice(0, 200));
+              if (fileArray.length <= 5) {
+                notify(`Queued "${file.name}" for background processing`, "info");
+              }
+            }
+          } catch (fileErr) {
+            failedCount += 1;
+            if (fileArray.length <= 5) {
+              notify(`"${file.name}" failed: ${(fileErr as Error).message}`, "err");
+            }
+          }
+          processedCount += 1;
+          setUploadProgress({ done: processedCount, total: fileArray.length, filename: file.name });
+        }
+      }
+
+      if (fileArray.length > 5) {
+        notify(
+          cancelUploadRef.current
+            ? `Cancelled · Queued ${processedCount - failedCount}/${fileArray.length} (${failedCount} failed)`
+            : `Queued ${processedCount - failedCount}/${fileArray.length} file(s)${failedCount > 0 ? ` (${failedCount} failed)` : ""}`,
+          cancelUploadRef.current || failedCount > 0 ? "info" : "ok"
+        );
       }
       await refreshSummary();
     } catch (err) {
@@ -203,6 +280,7 @@ export function AddFacePage({ userId }: { userId: string }) {
       notify(msg, "err");
     } finally {
       setUploading(false);
+      setUploadProgress(null);
       setGlobalLoading(false);
     }
   }
@@ -353,7 +431,7 @@ export function AddFacePage({ userId }: { userId: string }) {
       : 0;
 
   return (
-    <div>
+    <div className="archive-scope">
       {/* Header & Live Telemetry Strip */}
       <div
         style={{
@@ -453,6 +531,38 @@ export function AddFacePage({ userId }: { userId: string }) {
       {activeTab === "upload" && (
         <>
           <div className="card" style={stagedItems.length > 0 && !uploading ? { padding: "12px 14px" } : undefined}>
+            <div
+              className="mono"
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 8,
+                marginBottom: 10,
+                fontSize: "0.72rem",
+                color: "var(--muted)",
+              }}
+            >
+              {[
+                "1. SCRFD Detect",
+                "2. Align 112×112",
+                "3. AdaFace Embed",
+                "4. Qdrant Upsert",
+              ].map((step, idx) => (
+                <span
+                  key={step}
+                  style={{
+                    padding: "3px 8px",
+                    borderRadius: 4,
+                    border: `1px solid ${uploading ? "rgba(59, 130, 246, 0.45)" : "var(--border)"}`,
+                    background: uploading ? "rgba(37, 99, 235, 0.12)" : "var(--bg-elevated)",
+                    color: uploading ? "#93C5FD" : "var(--muted)",
+                  }}
+                >
+                  {step}
+                  {idx < 3 ? " →" : ""}
+                </span>
+              ))}
+            </div>
             <label
               className={`dropzone ${dragActive ? "drag-active" : ""}`}
               style={stagedItems.length > 0 && !uploading ? { padding: "16px 14px" } : undefined}
@@ -488,7 +598,34 @@ export function AddFacePage({ userId }: { userId: string }) {
             </label>
           </div>
 
-          {(uploading || hasActiveJobs) && <FaceScanLoader previewUrl={previewUrl} mode="detect" />}
+          {uploading && uploadProgress && uploadProgress.total > 1 && (
+            <div className="card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "10px 14px" }}>
+              <span className="mono" style={{ fontSize: "0.8rem" }}>
+                Batch Upload: {uploadProgress.done} / {uploadProgress.total} ({uploadProgress.filename})
+              </span>
+              <button
+                type="button"
+                className="btn btn-danger"
+                style={{ padding: "4px 10px", fontSize: "0.75rem" }}
+                onClick={() => {
+                  cancelUploadRef.current = true;
+                  notify("Stopping batch upload...", "info");
+                }}
+              >
+                Cancel Upload
+              </button>
+            </div>
+          )}
+
+          {(uploading || hasActiveJobs) && (
+            <FaceScanLoader
+              previewUrl={previewUrl}
+              mode="detect"
+              activeFilename={uploadProgress?.filename}
+              currentFileIndex={uploadProgress?.done}
+              totalFiles={uploadProgress?.total}
+            />
+          )}
 
           {/* Recently Saved Profiles Bar */}
           {savedLinks.length > 0 && (
@@ -639,8 +776,13 @@ export function AddFacePage({ userId }: { userId: string }) {
                                 </button>
                               </div>
                               <div style={{ padding: "5px 6px" }}>
-                                <div className="mono" style={{ fontSize: "0.68rem", color: "var(--accent)", fontWeight: 700 }}>
-                                  F-{String(f.index + 1).padStart(2, "0")} · {isSharp ? "SHARP" : "BLUR"}
+                                <div className="mono" style={{ fontSize: "0.68rem", color: "var(--accent)", fontWeight: 700, display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
+                                  <span>F-{String(f.index + 1).padStart(2, "0")} · {isSharp ? "SHARP" : "BLUR"} ({(f.quality_score * 100).toFixed(0)}%)</span>
+                                  {!isSharp && (
+                                    <span style={{ fontSize: "0.6rem", padding: "1px 4px", borderRadius: 3, background: "rgba(248, 113, 113, 0.15)", color: "#F87171", border: "1px solid rgba(248, 113, 113, 0.4)" }}>
+                                      BELOW GATE
+                                    </span>
+                                  )}
                                 </div>
                                 <div style={{ fontSize: "0.72rem", fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                                   {draftName || (f.matched_person?.name ?? "New Subject")}
@@ -811,14 +953,41 @@ export function AddFacePage({ userId }: { userId: string }) {
 
           {jobs.length > 0 && (
             <div className="card">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-                <h3 style={{ margin: 0 }}>Recent Ingestion Queue</h3>
-                <Link to="/persons" className="btn btn-secondary">
-                  View Person Profiles →
-                </Link>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                <h3 style={{ margin: 0 }}>Recent Ingestion Queue ({jobs.length})</h3>
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  {jobs.length > JOBS_PAGE_SIZE && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "4px 9px", fontSize: "0.75rem" }}
+                        disabled={jobsPage <= 1}
+                        onClick={() => setJobsPage((p) => Math.max(1, p - 1))}
+                      >
+                        ← Prev
+                      </button>
+                      <span className="mono" style={{ fontSize: "0.75rem", color: "var(--muted)" }}>
+                        {jobsPage} / {Math.ceil(jobs.length / JOBS_PAGE_SIZE)}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: "4px 9px", fontSize: "0.75rem" }}
+                        disabled={jobsPage * JOBS_PAGE_SIZE >= jobs.length}
+                        onClick={() => setJobsPage((p) => p + 1)}
+                      >
+                        Next →
+                      </button>
+                    </>
+                  )}
+                  <Link to="/persons" className="btn btn-secondary">
+                    View Person Profiles →
+                  </Link>
+                </div>
               </div>
               <div>
-                {jobs.map((j) => (
+                {jobs.slice((jobsPage - 1) * JOBS_PAGE_SIZE, jobsPage * JOBS_PAGE_SIZE).map((j) => (
                   <div key={j.id} style={{ padding: "10px 0", borderBottom: "1px solid var(--border)" }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
                       <div>

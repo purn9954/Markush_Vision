@@ -128,10 +128,10 @@ impl AppConfig {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "det_10g.onnx".to_string());
-        let emb_name = Path::new(&env_or("EMBEDDER_MODEL_PATH", "./models/glintr100.onnx".to_string()))
+        let emb_name = Path::new(&env_or("EMBEDDER_MODEL_PATH", "./models/adaface.onnx".to_string()))
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "glintr100.onnx".to_string());
+            .unwrap_or_else(|| "adaface.onnx".to_string());
 
         let models_dir = resolve_path(&paths.models_path);
 
@@ -154,7 +154,7 @@ impl AppConfig {
             embedder_model_path: models_dir.join(emb_name),
             face_det_threshold: env_or("FACE_DET_THRESHOLD", 0.45),
             face_nms_threshold: env_or("FACE_NMS_THRESHOLD", 0.40),
-            face_match_threshold: env_or("FACE_MATCH_THRESHOLD", 0.45),
+            face_match_threshold: env_or("FACE_MATCH_THRESHOLD", 0.36),
             min_face_size_px: env_or("MIN_FACE_SIZE_PX", 12),
 
             video_sample_fps: env_or("VIDEO_SAMPLE_FPS", 1.0),

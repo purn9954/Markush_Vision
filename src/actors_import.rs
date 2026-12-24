@@ -470,6 +470,7 @@ pub async fn run_actors_import(
                     None,
                     None,
                     face.quality_score,
+                    ml.model_version(),
                 )
                 .await?;
 

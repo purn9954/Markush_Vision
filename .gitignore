@@ -15,3 +15,14 @@
 
 # Large ONNX models (>100MB; see models/README.md)
 /models/*.onnx
+
+# Logs, caches, and local evaluation datasets
+*.log
+__pycache__/
+*.pyc
+/pairs.json
+/pairs_smoke.json
+/baseline_arcface.pairs.json
+/baseline_arcface.json
+/adaface.json
+/frontend/tsconfig.tsbuildinfo

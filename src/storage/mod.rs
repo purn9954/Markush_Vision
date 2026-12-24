@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 use crate::error::AppResult;
@@ -112,6 +114,22 @@ impl StorageService {
         Ok(rel_key)
     }
 
+    pub async fn save_video_frame_bytes(
+        &self,
+        user_id: Uuid,
+        media_id: Uuid,
+        face_id: Uuid,
+        jpeg_bytes: &[u8],
+    ) -> AppResult<String> {
+        let rel_key = format!("{}/frames/{}/{}.jpg", user_id, media_id, face_id);
+        let full_path = self.resolve_path(&rel_key);
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::write(&full_path, jpeg_bytes).await?;
+        Ok(rel_key)
+    }
+
     pub async fn save_staging_crop(
         &self,
         user_id: Uuid,
@@ -140,6 +158,33 @@ impl StorageService {
         let full_path: PathBuf = Path::new(&self.root).join(relative_key);
         let bytes = fs::read(full_path).await?;
         Ok(bytes)
+    }
+
+    /// Compute SHA-256 hex digest of an in-memory buffer.
+    pub fn compute_sha256_bytes(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hex::encode(hasher.finalize())
+    }
+
+    /// Stream a file from disk in 64KB chunks and compute its SHA-256 hex digest.
+    pub async fn compute_sha256_file(&self, key_or_path: &str) -> AppResult<String> {
+        let full_path = if Path::new(key_or_path).is_absolute() {
+            PathBuf::from(key_or_path)
+        } else {
+            self.resolve_path(key_or_path)
+        };
+        let mut file = fs::File::open(&full_path).await?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(hasher.finalize()))
     }
 
     pub async fn delete_file(&self, relative_key: &str) -> AppResult<()> {

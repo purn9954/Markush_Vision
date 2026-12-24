@@ -11,6 +11,10 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d:ro
+    deploy:
+      resources:
+        limits:
+          memory: 2G
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U face_user -d face_db"]
       interval: 5s
@@ -43,6 +47,10 @@ services:
       - "6334:6334" # gRPC (used by Rust backend)
     volumes:
       - qdrant_data:/qdrant/storage
+    deploy:
+      resources:
+        limits:
+          memory: 2G
 
   redis:
     image: redis:7-alpine
@@ -68,10 +76,11 @@ services:
       QDRANT_COLLECTION: face_embeddings
       STORAGE_ROOT: /app/data/storage
       DETECTOR_MODEL_PATH: /app/models/det_10g.onnx
-      EMBEDDER_MODEL_PATH: /app/models/glintr100.onnx
+      EMBEDDER_MODEL_PATH: /app/models/adaface.onnx
+      EMBEDDER_COLOR_ORDER: bgr
       FACE_DET_THRESHOLD: 0.45
       FACE_NMS_THRESHOLD: 0.40
-      FACE_MATCH_THRESHOLD: 0.45
+      FACE_MATCH_THRESHOLD: 0.36
       MIN_FACE_SIZE_PX: 12
       VIDEO_SAMPLE_FPS: 1.0
       VIDEO_INTRA_DEDUP_THRESHOLD: 0.70
@@ -82,6 +91,13 @@ services:
       - ./models:/app/models:ro
       - ./data/storage:/app/data/storage
       - /home/purn:/home/purn:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 4G
+        reservations:
+          memory: 1G
     depends_on:
       postgres:
         condition: service_healthy

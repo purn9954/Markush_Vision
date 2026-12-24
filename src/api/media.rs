@@ -10,6 +10,8 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use uuid::Uuid;
@@ -21,8 +23,8 @@ use crate::ml::exif::load_oriented_image;
 use crate::ml::ExtractedFace;
 
 /// POST /api/v1/media/upload
-/// Accepts multipart form-data with field `file` (image or video) and `X-User-Id` header.
-/// Returns `202 Accepted` immediately while the async worker processes faces in the background.
+/// Streams multipart `file` (image or video) directly to disk chunk-by-chunk (no 500MB RAM spike)
+/// and returns `202 Accepted` immediately while the async worker processes faces in the background.
 pub async fn upload_media(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -30,8 +32,8 @@ pub async fn upload_media(
 ) -> AppResult<(StatusCode, Json<Value>)> {
     let user_id = resolve_user(&headers, &state.pg).await?;
 
-    let mut uploaded: Option<(String, String, Vec<u8>)> = None;
-    while let Some(field) = multipart
+    let mut uploaded: Option<(Uuid, String, String, &'static str, String, String)> = None;
+    while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::BadRequest(format!("Multipart error: {e}")))?
@@ -41,34 +43,51 @@ pub async fn upload_media(
                 .file_name()
                 .unwrap_or("upload.bin")
                 .to_string();
-            let content_type = field
+            let mime_type = field
                 .content_type()
                 .unwrap_or("application/octet-stream")
                 .to_string();
-            let bytes = field
-                .bytes()
-                .await
-                .map_err(|e| AppError::BadRequest(format!("Failed reading upload bytes: {e}")))?;
+            let (media_type, ext) = classify_media(&filename, &mime_type)?;
+            let media_id = Uuid::new_v4();
+            let storage_key = format!("{user_id}/raw/{media_id}.{ext}");
+            let full_path = state.storage.resolve_path(&storage_key);
+            if let Some(parent) = full_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
 
-            uploaded = Some((filename, content_type, bytes.to_vec()));
+            let mut out_file = tokio::fs::File::create(&full_path).await?;
+            let mut hasher = Sha256::new();
+            while let Some(chunk) = field
+                .chunk()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Failed reading upload chunk: {e}")))?
+            {
+                hasher.update(&chunk);
+                out_file.write_all(&chunk).await?;
+            }
+            out_file.flush().await?;
+            let sha256_hash = hex::encode(hasher.finalize());
+
+            uploaded = Some((media_id, filename, mime_type, media_type, storage_key, sha256_hash));
             break;
         }
     }
 
-    let (filename, mime_type, bytes) =
+    let (_media_id, filename, mime_type, media_type, storage_key, sha256_hash) =
         uploaded.ok_or_else(|| AppError::BadRequest("Missing 'file' multipart field".to_string()))?;
 
-    let (media_type, ext) = classify_media(&filename, &mime_type)?;
-    let media_id = Uuid::new_v4();
-    let storage_key = state
-        .storage
-        .save_raw_media(user_id, media_id, &ext, &bytes)
-        .await?;
+    if let Some(existing_id) = state.pg.find_media_by_sha256(&sha256_hash).await? {
+        let _ = state.storage.delete_file(&storage_key).await;
+        return Err(AppError::BadRequest(format!(
+            "Duplicate evidence file: identical SHA-256 ({sha256_hash}) already exists as media {existing_id}"
+        )));
+    }
 
     let (media, job_id) = state
         .pg
         .create_media_and_job(user_id, media_type, &filename, &mime_type, &storage_key)
         .await?;
+    let _ = state.pg.set_media_sha256_hash(media.id, &sha256_hash).await;
 
     Ok((
         StatusCode::ACCEPTED,
@@ -76,7 +95,8 @@ pub async fn upload_media(
             "media_id": media.id,
             "job_id": job_id,
             "media_type": media.media_type,
-            "status": media.status
+            "status": media.status,
+            "sha256_hash": sha256_hash
         })),
     ))
 }
@@ -560,6 +580,7 @@ pub async fn commit_staged_media(
                     None,
                     None,
                     face.quality_score,
+                    state.ml.model_version(),
                 )
                 .await?;
             saved_persons.push(json!({ "index": orig_idx, "person_id": person.id }));
@@ -588,6 +609,7 @@ pub async fn commit_staged_media(
                 None,
                 None,
                 face.quality_score,
+                state.ml.model_version(),
             )
             .await?;
         saved_persons.push(json!({ "index": orig_idx, "person_id": person_id }));
@@ -633,5 +655,50 @@ fn classify_media(filename: &str, mime_type: &str) -> AppResult<(&'static str, S
     Err(AppError::BadRequest(format!(
         "Unsupported file type: {mime_type} ({filename})"
     )))
+}
+
+/// POST /api/v1/media/:id/verify-hash
+/// Computes the current SHA-256 hash of the stored media file on disk and compares it against the recorded DB hash.
+pub async fn verify_media_hash(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(media_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let media = state
+        .pg
+        .get_media(media_id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Media {media_id} not found")))?;
+
+    let current_hash = state
+        .storage
+        .compute_sha256_file(&media.storage_path)
+        .await
+        .map_err(|_| AppError::NotFound("Media file missing on disk during integrity check".to_string()))?;
+
+    let (is_match, original_hash, backfilled) = match media.sha256_hash {
+        Some(ref orig) => (orig == &current_hash, orig.clone(), false),
+        None => {
+            // Backfill legacy media rows that were ingested before SHA-256 chain-of-custody was enabled
+            let _ = state.pg.set_media_sha256_hash(media.id, &current_hash).await;
+            (true, current_hash.clone(), true)
+        }
+    };
+
+    let verified_at = if is_match {
+        Some(state.pg.mark_media_hash_verified(media.id).await?)
+    } else {
+        None
+    };
+
+    Ok(Json(json!({
+        "media_id": media.id,
+        "match": is_match,
+        "original_hash": original_hash,
+        "current_hash": current_hash,
+        "backfilled": backfilled,
+        "verified_at": verified_at
+    })))
 }
 

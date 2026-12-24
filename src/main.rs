@@ -1,9 +1,12 @@
 mod actors_import;
 mod api;
+mod cctv;
 mod config;
 mod db;
 mod error;
+mod imdb_wiki_import;
 mod ml;
+mod osint;
 mod storage;
 mod video;
 mod worker;
@@ -36,6 +39,11 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("Connecting to PostgreSQL (max_connections={})", cfg.db_max_connections);
     let pg = PostgresRepo::connect(&cfg.database_url, cfg.db_max_connections).await?;
+    api::auth::ensure_admin_auth_seeded(
+        &pg,
+        std::env::var("ADMIN_INITIAL_PASSWORD").ok().as_deref(),
+    )
+    .await?;
 
     tracing::info!("Connecting to Qdrant at {}", cfg.qdrant_url);
     let qdrant = VectorRepo::connect(&cfg.qdrant_url, &cfg.qdrant_collection).await?;
@@ -80,6 +88,12 @@ async fn main() -> anyhow::Result<()> {
                 storage: storage.clone(),
                 ml: Arc::clone(&ml),
                 staging: Arc::new(RwLock::new(HashMap::new())),
+                storage_usage_cache: Arc::new(RwLock::new(HashMap::new())),
+                cctv: Arc::new(cctv::CctvManager::new(
+                    pg.clone(),
+                    qdrant.clone(),
+                    Arc::clone(&ml),
+                )),
             })
         } else {
             None
@@ -99,6 +113,39 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Some(pos) = args.iter().position(|a| a == "--import-imdb-wiki") {
+        let raw_dir = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("/home/purn/datasets/deepseek");
+        let external_user_id = args
+            .iter()
+            .position(|a| a == "--user-id")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+            .unwrap_or("user_1");
+        let only = args
+            .iter()
+            .position(|a| a == "--only")
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str);
+        let accurate = args.iter().any(|a| a == "--accurate");
+
+        imdb_wiki_import::run_imdb_wiki_import(
+            pg,
+            qdrant,
+            storage,
+            ml,
+            std::path::Path::new(raw_dir),
+            external_user_id,
+            only,
+            !accurate,
+            cfg.worker_concurrency,
+        )
+        .await?;
+        return Ok(());
+    }
+
     let worker_ctx = Arc::new(WorkerContext {
         config: cfg.clone(),
         settings: Arc::clone(&settings),
@@ -109,6 +156,47 @@ async fn main() -> anyhow::Result<()> {
     });
     spawn_worker_pool(worker_ctx, cfg.worker_concurrency);
 
+    let sweep_pg = pg.clone();
+    let sweep_qdrant = qdrant.clone();
+    let sweep_storage_root = cfg.storage_root.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        // Skip immediate startup tick; run every 6 hours
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Ok(users) = sqlx::query_as::<_, (uuid::Uuid,)>("SELECT id FROM users")
+                .fetch_all(sweep_pg.pool())
+                .await
+            {
+                for (uid,) in users {
+                    match api::admin::run_integrity_repair_for_user(
+                        &sweep_pg,
+                        &sweep_qdrant,
+                        &sweep_storage_root,
+                        uid,
+                    )
+                    .await
+                    {
+                        Ok(summary) => {
+                            tracing::info!(user_id = %uid, %summary, "Scheduled 6h integrity sweep completed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(user_id = %uid, error = %e, "Scheduled 6h integrity sweep failed");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let cctv_mgr = Arc::new(cctv::CctvManager::new(
+        pg.clone(),
+        qdrant.clone(),
+        Arc::clone(&ml),
+    ));
+    cctv_mgr.sync_active_cameras().await;
+
     let app_state = AppState {
         config: cfg.clone(),
         settings,
@@ -117,6 +205,8 @@ async fn main() -> anyhow::Result<()> {
         storage,
         ml,
         staging: Arc::new(RwLock::new(HashMap::new())),
+        storage_usage_cache: Arc::new(RwLock::new(HashMap::new())),
+        cctv: cctv_mgr,
     };
 
     let router = build_router(app_state);

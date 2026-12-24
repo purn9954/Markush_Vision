@@ -9,9 +9,9 @@ use crate::db::{PostgresRepo, ProcessingJobRecord, VectorRepo};
 use crate::error::{AppError, AppResult};
 use crate::ml::detector::DetectConfig;
 use crate::ml::exif::open_oriented_image;
-use crate::ml::{ExtractedFace, FacePipeline};
+use crate::ml::{ExtractedFace, FacePipeline, PipelineOptions};
 use crate::storage::StorageService;
-use crate::video::{extract_frame_paths, upsert_best_video_track, VideoFaceTrack};
+use crate::video::process_video_streaming;
 
 pub struct WorkerContext {
     pub config: AppConfig,
@@ -78,29 +78,26 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
             (s.video_sample_fps, s.video_intra_dedup_threshold)
         };
 
-        let (_temp_dir, frame_paths) = extract_frame_paths(&media_path, sample_fps).await?;
-        let mut tracks: Vec<VideoFaceTrack> = Vec::new();
-
-        // Stream frames one-by-one from disk so long videos use constant low RAM
-        for (ts, frame_path) in frame_paths {
-            let ml = Arc::clone(&ctx.ml);
-            let fp_clone = frame_path.clone();
-            let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
-                let img = open_oriented_image(&fp_clone)?;
-                ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)
-            })
-            .await
-            .map_err(|e| AppError::Internal(e.into()))??;
-
-            for face in faces {
-                upsert_best_video_track(&mut tracks, face, ts, &frame_path, dedup_threshold);
-            }
-        }
+        let stream_res = process_video_streaming(
+            &media_path,
+            sample_fps,
+            Arc::clone(&ctx.ml),
+            detect_cfg,
+            dedup_threshold,
+            PipelineOptions {
+                crowd_mode,
+                is_live_mode: false,
+            },
+            false,
+        )
+        .await?;
 
         // Persist only the sharpest/best-quality appearance per track + its exact video frame,
         // using the top-3 sharpest frame mean embedding for stronger recognition accuracy.
-        for track in tracks {
+        for track in stream_res.tracks {
             let mean_emb = track.track_mean_embedding();
+            let best_frame_jpeg = track.best_frame_jpeg;
+            let best_ts = track.best_timestamp_ms;
             let mut best_face = track.best_face;
             best_face.embedding = mean_emb;
             if min_index_quality > 0.0 && best_face.quality_score < min_index_quality {
@@ -116,8 +113,8 @@ pub async fn process_job(ctx: &WorkerContext, job: &ProcessingJobRecord) -> AppR
                 media.user_id,
                 media.id,
                 best_face,
-                Some(track.best_timestamp_ms),
-                Some(track.best_frame_path.as_path()),
+                Some(best_ts),
+                Some(best_frame_jpeg.as_slice()),
             )
             .await?;
             total_saved += 1;
@@ -138,7 +135,7 @@ async fn persist_detected_face(
     media_id: Uuid,
     face: ExtractedFace,
     frame_timestamp_ms: Option<i64>,
-    source_frame_path: Option<&Path>,
+    source_frame_jpeg: Option<&[u8]>,
 ) -> AppResult<()> {
     let match_threshold = ctx.settings.read().await.face_match_threshold;
     // 1. Search Qdrant for an existing person belonging to this user
@@ -155,10 +152,10 @@ async fn persist_detected_face(
     let face_id = Uuid::new_v4();
     let qdrant_point_id = Uuid::new_v4();
 
-    let saved_frame_key = if let Some(src_frame) = source_frame_path {
+    let saved_frame_key = if let Some(frame_bytes) = source_frame_jpeg {
         Some(
             ctx.storage
-                .save_video_frame(user_id, media_id, face_id, src_frame)
+                .save_video_frame_bytes(user_id, media_id, face_id, frame_bytes)
                 .await?,
         )
     } else {
@@ -174,7 +171,7 @@ async fn persist_detected_face(
             .unwrap_or(best.person_id);
         (resolved_id, Some(best.similarity))
     } else {
-        // 2. Unseen person: save crop once under canonical person_id and create new Person profile
+        // 2. Unseen person: PG-first write + compensating delete if Qdrant upsert fails
         let new_person_id = Uuid::new_v4();
         let crop_key = ctx
             .storage
@@ -184,10 +181,6 @@ async fn persist_detected_face(
         let person = ctx
             .pg
             .create_person_with_id(new_person_id, user_id, &crop_key)
-            .await?;
-
-        ctx.qdrant
-            .upsert_face(qdrant_point_id, user_id, person.id, media_id, face.embedding)
             .await?;
 
         ctx.pg
@@ -203,20 +196,31 @@ async fn persist_detected_face(
                 frame_timestamp_ms,
                 saved_frame_key.as_deref(),
                 face.quality_score,
+                ctx.ml.model_version(),
             )
             .await?;
+
+        if let Err(e) = ctx
+            .qdrant
+            .upsert_face(qdrant_point_id, user_id, person.id, media_id, face.embedding)
+            .await
+        {
+            let _ = sqlx::query("DELETE FROM persons WHERE id = $1 AND user_id = $2")
+                .bind(person.id)
+                .bind(user_id)
+                .execute(ctx.pg.pool())
+                .await;
+            let _ = ctx.storage.delete_file(&crop_key).await;
+            return Err(e);
+        }
 
         return Ok(());
     };
 
-    // 3. Existing person matched: save crop, upsert embedding, insert face row
+    // 3. Existing person matched: PG-first write + compensating delete if Qdrant upsert fails
     let crop_key = ctx
         .storage
         .save_face_crop(user_id, person_id, face_id, &face.crop_jpeg)
-        .await?;
-
-    ctx.qdrant
-        .upsert_face(qdrant_point_id, user_id, person_id, media_id, face.embedding)
         .await?;
 
     ctx.pg
@@ -232,8 +236,23 @@ async fn persist_detected_face(
             frame_timestamp_ms,
             saved_frame_key.as_deref(),
             face.quality_score,
+            ctx.ml.model_version(),
         )
         .await?;
+
+    if let Err(e) = ctx
+        .qdrant
+        .upsert_face(qdrant_point_id, user_id, person_id, media_id, face.embedding)
+        .await
+    {
+        let _ = sqlx::query("DELETE FROM faces WHERE qdrant_point_id = $1 AND user_id = $2")
+            .bind(qdrant_point_id)
+            .bind(user_id)
+            .execute(ctx.pg.pool())
+            .await;
+        let _ = ctx.storage.delete_file(&crop_key).await;
+        return Err(e);
+    }
 
     if let Ok(points) = sqlx::query_as::<_, (Uuid, f32)>(
         "SELECT qdrant_point_id, quality_score FROM faces WHERE user_id = $1 AND person_id = $2",

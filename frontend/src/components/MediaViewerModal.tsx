@@ -77,16 +77,24 @@ export function MediaViewerModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [hasPrev, hasNext, onPrev, onNext, onClose]);
 
-  function handleWheel(e: React.WheelEvent) {
-    if (!isShowingImage) return;
-    e.preventDefault();
-    const delta = e.deltaY < 0 ? 0.25 : -0.25;
-    setZoom((prev) => {
-      const next = Math.min(5, Math.max(1, Number((prev + delta).toFixed(2))));
-      if (next === 1) setPan({ x: 0, y: 0 });
-      return next;
-    });
-  }
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!isShowingImage) return;
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.25 : -0.25;
+      setZoom((prev) => {
+        const next = Math.min(5, Math.max(1, Number((prev + delta).toFixed(2))));
+        if (next === 1) setPan({ x: 0, y: 0 });
+        return next;
+      });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [isShowingImage]);
 
   return (
     <div
@@ -213,6 +221,7 @@ export function MediaViewerModal({
         </div>
 
         <div
+          ref={viewportRef}
           style={{
             overflow: "hidden",
             display: "flex",
@@ -224,7 +233,6 @@ export function MediaViewerModal({
             maxHeight: "74vh",
             cursor: isShowingImage && zoom > 1 ? (dragging ? "grabbing" : "grab") : "default",
           }}
-          onWheel={handleWheel}
           onMouseDown={(e) => {
             if (!isShowingImage || zoom <= 1) return;
             setDragging(true);
@@ -261,6 +269,9 @@ export function MediaViewerModal({
                     h: e.currentTarget.naturalHeight,
                   })
                 }
+                onError={(e) => {
+                  e.currentTarget.alt = "Image failed to load (404 or unreadable)";
+                }}
               />
               {dims && bbox && (
                 <div

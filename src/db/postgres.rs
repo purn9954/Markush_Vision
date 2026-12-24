@@ -24,6 +24,10 @@ pub struct MediaRecord {
     pub status: String,
     pub faces_detected: i32,
     pub error_message: Option<String>,
+    #[sqlx(default)]
+    pub sha256_hash: Option<String>,
+    #[sqlx(default)]
+    pub hash_verified_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -45,6 +49,8 @@ pub struct PersonRecord {
     pub is_watchlist: bool,
     #[sqlx(default)]
     pub watchlist_reason: Option<String>,
+    #[sqlx(default)]
+    pub custom_fields: serde_json::Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -113,6 +119,8 @@ pub struct InvestigationPersonRecord {
     pub is_watchlist: bool,
     #[sqlx(default)]
     pub watchlist_reason: Option<String>,
+    #[sqlx(default)]
+    pub custom_fields: serde_json::Value,
     pub created_at: DateTime<Utc>,
 }
 
@@ -226,6 +234,7 @@ pub struct FaceWithMediaRecord {
     pub frame_timestamp_ms: Option<i64>,
     pub frame_path: Option<String>,
     pub quality_score: f32,
+    pub model_version: String,
     pub created_at: DateTime<Utc>,
     pub media_type: String,
     pub original_filename: String,
@@ -449,6 +458,187 @@ impl PostgresRepo {
         .execute(&pool)
         .await?;
 
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT FALSE")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS auth_config (
+                id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+                admin_name TEXT NOT NULL DEFAULT 'Admin',
+                auth_mode TEXT NOT NULL DEFAULT 'face_or_password',
+                password_hash TEXT,
+                admin_face_embedding REAL[],
+                admin_face_preview TEXT,
+                admin_person_id UUID,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query("ALTER TABLE auth_config ADD COLUMN IF NOT EXISTS admin_person_id UUID")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                expires_at TIMESTAMPTZ NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS auth_face_challenges (
+                id UUID PRIMARY KEY,
+                instruction TEXT NOT NULL,
+                expires_at TIMESTAMPTZ NOT NULL,
+                used BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS auth_rate_limits (
+                ip_key TEXT PRIMARY KEY,
+                failed_count INT NOT NULL DEFAULT 0,
+                locked_until TIMESTAMPTZ,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_faces_person_created_covering
+            ON faces (person_id, created_at DESC)
+            INCLUDE (crop_path, quality_score, det_confidence)
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            ALTER TABLE media_files
+                ADD COLUMN IF NOT EXISTS sha256_hash VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS hash_verified_at TIMESTAMPTZ
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_media_files_sha256_unique ON media_files (sha256_hash) WHERE sha256_hash IS NOT NULL",
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query("ALTER TABLE persons ADD COLUMN IF NOT EXISTS custom_fields JSONB NOT NULL DEFAULT '{}'::jsonb")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query("ALTER TABLE auth_config ADD COLUMN IF NOT EXISTS custom_field_schema JSONB NOT NULL DEFAULT '[]'::jsonb")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS watchlists (
+                id UUID PRIMARY KEY,
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_watchlists_user ON watchlists (user_id)")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS watchlist_members (
+                watchlist_id UUID NOT NULL REFERENCES watchlists(id) ON DELETE CASCADE,
+                person_id UUID NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+                added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (watchlist_id, person_id)
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS cameras (
+                id UUID PRIMARY KEY,
+                user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                rtsp_url TEXT NOT NULL,
+                name TEXT NOT NULL,
+                hls_url TEXT,
+                watchlist_id UUID REFERENCES watchlists(id) ON DELETE SET NULL,
+                is_active BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_cameras_user ON cameras (user_id)")
+            .execute(&pool)
+            .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id BIGSERIAL PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                actor_ip TEXT,
+                action TEXT NOT NULL,
+                target_type TEXT,
+                target_id UUID,
+                metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_audit_user_time ON audit_log (user_id, created_at DESC)",
+        )
+        .execute(&pool)
+        .await?;
+
         Ok(Self { pool })
     }
 
@@ -657,7 +847,7 @@ impl PostgresRepo {
         let rec = sqlx::query_as::<_, MediaRecord>(
             r#"
             SELECT id, user_id, media_type, original_filename, mime_type, storage_path,
-                   status, faces_detected, error_message, created_at, updated_at
+                   status, faces_detected, error_message, sha256_hash, hash_verified_at, created_at, updated_at
             FROM media_files
             WHERE id = $1 AND user_id = $2
             "#,
@@ -674,7 +864,7 @@ impl PostgresRepo {
         let rec = sqlx::query_as::<_, MediaRecord>(
             r#"
             SELECT id, user_id, media_type, original_filename, mime_type, storage_path,
-                   status, faces_detected, error_message, created_at, updated_at
+                   status, faces_detected, error_message, sha256_hash, hash_verified_at, created_at, updated_at
             FROM media_files
             WHERE id = $1
             "#,
@@ -842,6 +1032,7 @@ impl PostgresRepo {
         frame_timestamp_ms: Option<i64>,
         frame_path: Option<&str>,
         quality_score: f32,
+        model_version: &str,
     ) -> AppResult<FaceRecord> {
         let mut tx = self.pool.begin().await?;
 
@@ -850,9 +1041,9 @@ impl PostgresRepo {
             INSERT INTO faces (
                 user_id, person_id, media_id, qdrant_point_id, crop_path,
                 bbox_x1, bbox_y1, bbox_x2, bbox_y2,
-                det_confidence, match_similarity, frame_timestamp_ms, frame_path, quality_score
+                det_confidence, match_similarity, frame_timestamp_ms, frame_path, quality_score, model_version
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             RETURNING id, user_id, person_id, media_id, qdrant_point_id, crop_path,
                       bbox_x1, bbox_y1, bbox_x2, bbox_y2,
                       det_confidence, match_similarity, frame_timestamp_ms, created_at
@@ -872,6 +1063,7 @@ impl PostgresRepo {
         .bind(frame_timestamp_ms)
         .bind(frame_path)
         .bind(quality_score)
+        .bind(model_version)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -929,7 +1121,7 @@ impl PostgresRepo {
                        FROM persons c
                        WHERE c.linked_to_person_id = p.id AND c.user_id = $1
                    ), 0)) AS face_count,
-                   p.is_watchlist, p.watchlist_reason,
+                   p.is_watchlist, p.watchlist_reason, p.custom_fields,
                    p.created_at, p.updated_at
             FROM persons p
             WHERE p.user_id = $1
@@ -961,7 +1153,7 @@ impl PostgresRepo {
         let row = sqlx::query_as::<_, PersonRecord>(
             r#"
             SELECT id, user_id, name, bio, about, location, occupation, tags, social_links,
-                   primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
+                   primary_face_path, face_count, is_watchlist, watchlist_reason, custom_fields, created_at, updated_at
             FROM persons
             WHERE id = $1 AND user_id = $2
             "#,
@@ -985,7 +1177,7 @@ impl PostgresRepo {
             r#"
             SELECT f.id, f.user_id, f.person_id, f.media_id, f.qdrant_point_id, f.crop_path,
                    f.bbox_x1, f.bbox_y1, f.bbox_x2, f.bbox_y2,
-                   f.det_confidence, f.match_similarity, f.frame_timestamp_ms, f.frame_path, f.quality_score, f.created_at,
+                   f.det_confidence, f.match_similarity, f.frame_timestamp_ms, f.frame_path, f.quality_score, f.model_version, f.created_at,
                    m.media_type, m.original_filename
             FROM faces f
             JOIN media_files m ON m.id = f.media_id
@@ -1036,7 +1228,7 @@ impl PostgresRepo {
                 updated_at = NOW()
             WHERE id = $1 AND user_id = $2
             RETURNING id, user_id, name, bio, about, location, occupation, tags, social_links,
-                      primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
+                      primary_face_path, face_count, is_watchlist, watchlist_reason, custom_fields, created_at, updated_at
             "#,
         )
         .bind(person_id)
@@ -1052,6 +1244,168 @@ impl PostgresRepo {
         .await?;
 
         Ok(row)
+    }
+
+    pub async fn update_person_custom_fields(
+        &self,
+        person_id: Uuid,
+        user_id: Uuid,
+        custom_fields: &serde_json::Value,
+    ) -> AppResult<()> {
+        sqlx::query(
+            "UPDATE persons SET custom_fields = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2",
+        )
+        .bind(person_id)
+        .bind(user_id)
+        .bind(custom_fields)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_custom_field_schema(&self) -> AppResult<Vec<String>> {
+        sqlx::query("INSERT INTO auth_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+            .execute(&self.pool)
+            .await?;
+        let val: serde_json::Value = sqlx::query_scalar(
+            "SELECT COALESCE(custom_field_schema, '[]'::jsonb) FROM auth_config WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(serde_json::from_value(val).unwrap_or_default())
+    }
+
+    pub async fn set_custom_field_schema(&self, fields: &[String]) -> AppResult<Vec<String>> {
+        sqlx::query("INSERT INTO auth_config (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+            .execute(&self.pool)
+            .await?;
+        let cleaned: Vec<String> = fields
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let val = serde_json::to_value(&cleaned).unwrap_or_else(|_| serde_json::json!([]));
+        sqlx::query("UPDATE auth_config SET custom_field_schema = $1, updated_at = NOW() WHERE id = 1")
+            .bind(val)
+            .execute(&self.pool)
+            .await?;
+        Ok(cleaned)
+    }
+
+    pub async fn bulk_delete_persons(
+        &self,
+        user_id: Uuid,
+        ids: &[Uuid],
+    ) -> AppResult<(u64, Vec<Uuid>, Vec<String>)> {
+        if ids.is_empty() {
+            return Ok((0, Vec::new(), Vec::new()));
+        }
+        let mut tx = self.pool.begin().await?;
+
+        let face_rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT qdrant_point_id, crop_path FROM faces WHERE user_id = $1 AND person_id = ANY($2)",
+        )
+        .bind(user_id)
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let point_ids: Vec<Uuid> = face_rows.iter().map(|(pid, _)| *pid).collect();
+        let crop_paths: Vec<String> = face_rows.into_iter().map(|(_, p)| p).collect();
+
+        sqlx::query("DELETE FROM faces WHERE user_id = $1 AND person_id = ANY($2)")
+            .bind(user_id)
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
+
+        let res = sqlx::query("DELETE FROM persons WHERE user_id = $1 AND id = ANY($2)")
+            .bind(user_id)
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok((res.rows_affected(), point_ids, crop_paths))
+    }
+
+    pub async fn bulk_merge_persons(
+        &self,
+        user_id: Uuid,
+        ids: &[Uuid],
+        target_id: Uuid,
+    ) -> AppResult<Vec<Uuid>> {
+        let source_ids: Vec<Uuid> = ids.iter().copied().filter(|id| *id != target_id).collect();
+        if source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        let exists: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM persons WHERE id = $1 AND user_id = $2",
+        )
+        .bind(target_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if exists.is_none() {
+            return Err(crate::error::AppError::NotFound(format!(
+                "Target person {target_id} not found"
+            )));
+        }
+
+        let point_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT qdrant_point_id FROM faces WHERE user_id = $1 AND person_id = ANY($2)",
+        )
+        .bind(user_id)
+        .bind(&source_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE faces SET person_id = $1 WHERE user_id = $2 AND person_id = ANY($3)",
+        )
+        .bind(target_id)
+        .bind(user_id)
+        .bind(&source_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE investigation_subjects SET person_id = $1 WHERE user_id = $2 AND person_id = ANY($3)",
+        )
+        .bind(target_id)
+        .bind(user_id)
+        .bind(&source_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE persons SET linked_to_person_id = $1, face_count = 0, updated_at = NOW() WHERE user_id = $2 AND id = ANY($3)",
+        )
+        .bind(target_id)
+        .bind(user_id)
+        .bind(&source_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            UPDATE persons
+            SET face_count = (SELECT COUNT(*)::INT FROM faces WHERE person_id = $1),
+                updated_at = NOW()
+            WHERE id = $1 AND user_id = $2
+            "#,
+        )
+        .bind(target_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(point_ids)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1460,7 +1814,7 @@ impl PostgresRepo {
         let rows = sqlx::query_as::<_, MediaRecord>(
             r#"
             SELECT id, user_id, media_type, original_filename, mime_type, storage_path,
-                   status, faces_detected, error_message, created_at, updated_at
+                   status, faces_detected, error_message, sha256_hash, hash_verified_at, created_at, updated_at
             FROM media_files
             WHERE user_id = $1
               AND ($2::TEXT IS NULL OR status = $2)
@@ -1478,6 +1832,33 @@ impl PostgresRepo {
         .await?;
 
         Ok(rows)
+    }
+
+    pub async fn find_media_by_sha256(&self, sha256_hash: &str) -> AppResult<Option<Uuid>> {
+        let id = sqlx::query_scalar("SELECT id FROM media_files WHERE sha256_hash = $1 LIMIT 1")
+            .bind(sha256_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(id)
+    }
+
+    pub async fn set_media_sha256_hash(&self, media_id: Uuid, sha256_hash: &str) -> AppResult<()> {
+        sqlx::query("UPDATE media_files SET sha256_hash = $1, updated_at = NOW() WHERE id = $2")
+            .bind(sha256_hash)
+            .bind(media_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn mark_media_hash_verified(&self, media_id: Uuid) -> AppResult<DateTime<Utc>> {
+        let ts: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE media_files SET hash_verified_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING hash_verified_at",
+        )
+        .bind(media_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ts)
     }
 
     /// Delete a media file and all faces extracted from it, returning Qdrant point IDs, crop paths, and raw storage_path.

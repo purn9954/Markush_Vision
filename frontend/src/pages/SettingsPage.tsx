@@ -9,6 +9,7 @@ import {
   StorageUsageResponse,
   checkIntegrity,
   exportAllData,
+  getCustomFieldSchema,
   getPathsConfig,
   getSettings,
   getStorageUsage,
@@ -17,6 +18,7 @@ import {
   resetAllData,
   resetPathsConfig,
   savePathsConfig,
+  setCustomFieldSchema,
   updateSettings,
 } from "../api";
 import { useUi } from "../components/ToastContext";
@@ -27,6 +29,9 @@ export function SettingsPage({ userId }: { userId: string }) {
 
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
   const [saving, setSaving] = useState(false);
+  const [customFieldsSchema, setCustomFieldsSchema] = useState<string[]>([]);
+  const [newFieldName, setNewFieldName] = useState("");
+  const [savingSchema, setSavingSchema] = useState(false);
   const [confirmText, setConfirmText] = useState("");
   const [wiping, setWiping] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,6 +57,16 @@ export function SettingsPage({ userId }: { userId: string }) {
   const [integrity, setIntegrity] = useState<IntegrityCheckResponse | null>(null);
   const [checkingIntegrity, setCheckingIntegrity] = useState(false);
   const [repairingIntegrity, setRepairingIntegrity] = useState(false);
+  const [rescanProgress, setRescanProgress] = useState<{
+    status: string;
+    total: number;
+    processed: number;
+    updated: number;
+    failed: number;
+    model_version?: string;
+    stale_count?: number;
+    error?: string | null;
+  } | null>(null);
 
   async function refreshStorageUsage() {
     setLoadingStorage(true);
@@ -64,6 +79,52 @@ export function SettingsPage({ userId }: { userId: string }) {
       setLoadingStorage(false);
     }
   }
+
+  async function fetchRescanStatus() {
+    const res = await fetch("/api/v1/admin/rescan-qdrant/status", {
+      headers: { "X-User-Id": userId || "user_1" },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setRescanProgress(data);
+      return data;
+    }
+    return null;
+  }
+
+  async function handleStartRescan() {
+    try {
+      const res = await fetch("/api/v1/admin/rescan-qdrant?only_stale=true", {
+        method: "POST",
+        headers: { "X-User-Id": userId || "user_1" },
+      });
+      if (!res.ok) throw new Error("Failed to start Qdrant rescan");
+      const data = await res.json();
+      setRescanProgress(data);
+      notify(
+        data.total === 0 ? "No existing faces found to rescan." : `Started re-embedding ${data.total} faces in Qdrant...`,
+        "info"
+      );
+    } catch (err) {
+      notify((err as Error).message, "err");
+    }
+  }
+
+  useEffect(() => {
+    void fetchRescanStatus();
+  }, [userId]);
+
+  useEffect(() => {
+    if (rescanProgress?.status !== "running") return;
+    const timer = window.setInterval(() => {
+      void fetchRescanStatus().then((d) => {
+        if (d && d.status === "completed") {
+          notify(`Qdrant rescan complete: ${d.updated} updated, ${d.failed} failed.`, "ok");
+        }
+      });
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [rescanProgress?.status, userId]);
 
   async function handleCheckIntegrity() {
     setCheckingIntegrity(true);
@@ -107,6 +168,9 @@ export function SettingsPage({ userId }: { userId: string }) {
       })
       .catch((e) => setError((e as Error).message))
       .finally(() => setGlobalLoading(false));
+    void getCustomFieldSchema(userId)
+      .then((fields) => setCustomFieldsSchema(fields))
+      .catch(() => {});
   }, [userId, setGlobalLoading]);
 
   async function handleSavePaths(e: FormEvent) {
@@ -213,7 +277,7 @@ export function SettingsPage({ userId }: { userId: string }) {
   }
 
   return (
-    <div>
+    <div className="archive-scope">
       <h2 style={{ marginTop: 0 }}>Settings &amp; Database Control</h2>
       <p style={{ color: "var(--muted)", marginTop: -6 }}>
         Tune AI detection, matching, and video sampling thresholds live, or reset the entire
@@ -625,6 +689,16 @@ export function SettingsPage({ userId }: { userId: string }) {
             >
               {checkingIntegrity ? "Scanning..." : "Run Integrity Check"}
             </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={rescanProgress?.status === "running"}
+              onClick={() => void handleStartRescan()}
+            >
+              {rescanProgress?.status === "running"
+                ? `Re-embedding (${rescanProgress.processed}/${rescanProgress.total})...`
+                : "Rescan & Re-embed Qdrant"}
+            </button>
             {integrity && !integrity.healthy && (
               <button
                 type="button"
@@ -660,6 +734,145 @@ export function SettingsPage({ userId }: { userId: string }) {
             <div>MISSING QDRANT VECTORS: <strong style={{ color: integrity.missing_qdrant_vectors > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.missing_qdrant_vectors}</strong></div>
             <div>MISSING DISK FILES: <strong style={{ color: integrity.missing_disk_files > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.missing_disk_files}</strong></div>
             <div>FACE COUNT MISMATCHES: <strong style={{ color: integrity.face_count_mismatches > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.face_count_mismatches}</strong></div>
+          </div>
+        )}
+
+        {rescanProgress && (rescanProgress.status !== "idle" || (rescanProgress.stale_count ?? 0) > 0) && (
+          <div
+            className="mono"
+            style={{
+              marginTop: 14,
+              padding: "12px",
+              borderRadius: 6,
+              background: "rgba(37, 99, 235, 0.08)",
+              border: "1px solid rgba(59, 130, 246, 0.35)",
+              fontSize: "0.82rem",
+            }}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 8, flexWrap: "wrap", gap: 8 }}>
+              <span>
+                ACTIVE MODEL: <strong style={{ color: "#93C5FD" }}>{rescanProgress.model_version || "arcface"}</strong> •{" "}
+                STALE VECTORS:{" "}
+                <strong style={{ color: (rescanProgress.stale_count ?? 0) > 0 ? "#F4B942" : "#20D6A0" }}>
+                  {rescanProgress.stale_count ?? 0}
+                </strong>{" "}
+                • STATUS:{" "}
+                <strong style={{ color: rescanProgress.status === "completed" ? "#20D6A0" : "#60A5FA" }}>
+                  {rescanProgress.status.toUpperCase()}
+                </strong>
+              </span>
+              {rescanProgress.status !== "idle" && (
+                <span>
+                  {rescanProgress.processed} / {rescanProgress.total} faces (
+                  {rescanProgress.total > 0 ? Math.round((rescanProgress.processed / rescanProgress.total) * 100) : 100}%) •{" "}
+                  <span style={{ color: "#20D6A0" }}>{rescanProgress.updated} updated</span>
+                  {rescanProgress.failed > 0 && (
+                    <span style={{ color: "#FF5263" }}> • {rescanProgress.failed} failed</span>
+                  )}
+                </span>
+              )}
+            </div>
+            {rescanProgress.status !== "idle" && (
+              <div style={{ width: "100%", height: 8, borderRadius: 999, background: "rgba(255,255,255,0.08)", overflow: "hidden" }}>
+                <div
+                  style={{
+                    width: `${rescanProgress.total > 0 ? Math.round((rescanProgress.processed / rescanProgress.total) * 100) : 100}%`,
+                    height: "100%",
+                    background: rescanProgress.status === "completed" ? "#20D6A0" : "linear-gradient(90deg, #2563eb, #60a5fa)",
+                    transition: "width 0.25s ease",
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginBottom: 18 }}>
+        <h3 style={{ marginTop: 0 }}>Admin Custom Profile Fields</h3>
+        <p style={{ color: "var(--muted)", fontSize: "0.86rem", marginTop: 0 }}>
+          Define custom metadata fields (e.g., <strong>Alias</strong>, <strong>Gang Affiliation</strong>, <strong>Case Priority</strong>) that appear as editable inputs on every Person Profile.
+        </p>
+        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
+          <input
+            className="input"
+            style={{ maxWidth: 280 }}
+            value={newFieldName}
+            onChange={(e) => setNewFieldName(e.target.value)}
+            placeholder="New field name (e.g. Alias)"
+          />
+          <button
+            type="button"
+            className="btn"
+            disabled={savingSchema || !newFieldName.trim()}
+            onClick={() => {
+              const name = newFieldName.trim();
+              if (!name) return;
+              if (customFieldsSchema.includes(name)) {
+                notify("Field already exists", "err");
+                return;
+              }
+              const next = [...customFieldsSchema, name];
+              setSavingSchema(true);
+              void setCustomFieldSchema(userId, next)
+                .then((saved) => {
+                  setCustomFieldsSchema(saved);
+                  setNewFieldName("");
+                  notify(`Added custom field "${name}"`, "ok");
+                })
+                .catch((err) => notify((err as Error).message, "err"))
+                .finally(() => setSavingSchema(false));
+            }}
+          >
+            + Add Field
+          </button>
+        </div>
+        {customFieldsSchema.length === 0 ? (
+          <div style={{ color: "var(--muted)", fontSize: "0.84rem" }}>No custom fields defined yet.</div>
+        ) : (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {customFieldsSchema.map((f) => (
+              <span
+                key={f}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "4px 10px",
+                  borderRadius: 4,
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--border)",
+                  fontSize: "0.82rem",
+                }}
+              >
+                {f}
+                <button
+                  type="button"
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    color: "#fca5a5",
+                    cursor: "pointer",
+                    fontWeight: 700,
+                    padding: 0,
+                  }}
+                  onClick={() => {
+                    const next = customFieldsSchema.filter((x) => x !== f);
+                    setSavingSchema(true);
+                    void setCustomFieldSchema(userId, next)
+                      .then((saved) => {
+                        setCustomFieldsSchema(saved);
+                        notify(`Removed "${f}"`, "ok");
+                      })
+                      .catch((err) => notify((err as Error).message, "err"))
+                      .finally(() => setSavingSchema(false));
+                  }}
+                  title="Remove field"
+                >
+                  ✕
+                </button>
+              </span>
+            ))}
           </div>
         )}
       </div>

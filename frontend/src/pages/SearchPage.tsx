@@ -56,7 +56,7 @@ export function SearchPage({ userId }: { userId: string }) {
   }, [userId, query, setGlobalLoading]);
 
   return (
-    <div>
+    <div className="archive-scope">
       <div
         style={{
           display: "flex",

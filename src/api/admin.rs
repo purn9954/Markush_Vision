@@ -396,12 +396,20 @@ fn dir_stats_recursive(path: &Path) -> (u64, u64) {
 }
 
 /// GET /api/v1/admin/storage-usage
-/// Exact disk usage breakdown per category for the active user + shared models/migrations.
+/// Exact disk usage breakdown per category for the active user + shared models/migrations (cached 60s).
 pub async fn get_storage_usage(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Json<Value>> {
     let user_id = resolve_user(&headers, &state.pg).await?;
+    {
+        let cache = state.storage_usage_cache.read().await;
+        if let Some((cached_at, val)) = cache.get(&user_id) {
+            if cached_at.elapsed() < std::time::Duration::from_secs(60) {
+                return Ok(Json(val.clone()));
+            }
+        }
+    }
     let paths = PersistedPathConfig::load_or_default();
 
     let usage = tokio::task::spawn_blocking(move || {
@@ -442,6 +450,11 @@ pub async fn get_storage_usage(
     })
     .await
     .map_err(|e| AppError::Internal(e.into()))?;
+
+    {
+        let mut cache = state.storage_usage_cache.write().await;
+        cache.insert(user_id, (std::time::Instant::now(), usage.clone()));
+    }
 
     Ok(Json(usage))
 }
@@ -511,25 +524,22 @@ pub async fn check_integrity(
     })))
 }
 
-/// POST /api/v1/admin/integrity/repair
-/// Repairs out-of-sync person face_count values, deletes orphaned Qdrant vectors,
-/// and removes face rows whose crop files no longer exist on disk.
-pub async fn repair_integrity(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Json<Value>> {
-    let user_id = resolve_user(&headers, &state.pg).await?;
-    let storage_root = state.config.storage_root.clone();
-
+pub async fn run_integrity_repair_for_user(
+    pg: &crate::db::PostgresRepo,
+    qdrant: &crate::db::VectorRepo,
+    storage_root: &Path,
+    user_id: Uuid,
+) -> AppResult<Value> {
+    let storage_root_owned = storage_root.to_path_buf();
     let db_faces: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT id, qdrant_point_id, crop_path FROM faces WHERE user_id = $1",
     )
     .bind(user_id)
-    .fetch_all(state.pg.pool())
+    .fetch_all(pg.pool())
     .await?;
 
     let db_point_set: HashSet<Uuid> = db_faces.iter().map(|(_, q, _)| *q).collect();
-    let qdrant_points = state.qdrant.list_user_point_ids(user_id).await?;
+    let qdrant_points = qdrant.list_user_point_ids(user_id).await?;
     let orphan_qids: Vec<Uuid> = qdrant_points
         .into_iter()
         .filter(|qid| !db_point_set.contains(qid))
@@ -537,13 +547,15 @@ pub async fn repair_integrity(
 
     let deleted_orphan_vectors = orphan_qids.len();
     for chunk in orphan_qids.chunks(200) {
-        state.qdrant.delete_points_by_ids(chunk).await?;
+        qdrant.delete_points_by_ids(chunk).await?;
     }
 
+    let db_crop_set: HashSet<String> = db_faces.iter().map(|(_, _, c)| c.clone()).collect();
+    let sr_for_missing = storage_root_owned.clone();
     let missing_rows: Vec<(Uuid, Uuid)> = tokio::task::spawn_blocking(move || {
         db_faces
             .into_iter()
-            .filter(|(_, _, crop)| !storage_root.join(crop).exists())
+            .filter(|(_, _, crop)| !sr_for_missing.join(crop).exists())
             .map(|(fid, qid, _)| (fid, qid))
             .collect()
     })
@@ -557,12 +569,44 @@ pub async fn repair_integrity(
         sqlx::query("DELETE FROM faces WHERE user_id = $1 AND id = ANY($2)")
             .bind(user_id)
             .bind(&missing_fids)
-            .execute(state.pg.pool())
+            .execute(pg.pool())
             .await?;
         for chunk in missing_qids.chunks(200) {
-            let _ = state.qdrant.delete_points_by_ids(chunk).await;
+            let _ = qdrant.delete_points_by_ids(chunk).await;
         }
     }
+
+    // Also remove orphaned crop files in `<user_id>/faces/` with no matching DB row
+    let faces_dir = storage_root_owned.join(user_id.to_string()).join("faces");
+    let sr_for_orphan = storage_root_owned;
+    let deleted_orphan_files = tokio::task::spawn_blocking(move || {
+        let mut deleted = 0usize;
+        if let Ok(person_dirs) = std::fs::read_dir(&faces_dir) {
+            for p_entry in person_dirs.flatten() {
+                let p_path = p_entry.path();
+                if p_path.is_dir() {
+                    if let Ok(files) = std::fs::read_dir(&p_path) {
+                        for f_entry in files.flatten() {
+                            let f_path = f_entry.path();
+                            if f_path.is_file() {
+                                if let Ok(rel) = f_path.strip_prefix(&sr_for_orphan) {
+                                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                    if !db_crop_set.contains(&rel_str) {
+                                        if std::fs::remove_file(&f_path).is_ok() {
+                                            deleted += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        deleted
+    })
+    .await
+    .unwrap_or(0);
 
     // Recalculate persons.face_count accurately
     let fixed_face_counts = sqlx::query(
@@ -575,15 +619,67 @@ pub async fn repair_integrity(
         "#,
     )
     .bind(user_id)
-    .execute(state.pg.pool())
+    .execute(pg.pool())
     .await?
     .rows_affected();
 
-    Ok(Json(json!({
+    Ok(json!({
         "deleted_orphan_vectors": deleted_orphan_vectors,
         "deleted_missing_faces": deleted_missing_faces,
+        "deleted_orphan_files": deleted_orphan_files,
         "fixed_face_counts": fixed_face_counts
-    })))
+    }))
+}
+
+/// POST /api/v1/admin/integrity/repair
+/// Repairs out-of-sync person face_count values, deletes orphaned Qdrant vectors,
+/// removes face rows whose crop files no longer exist on disk, and deletes orphan crop files.
+pub async fn repair_integrity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let res = run_integrity_repair_for_user(
+        &state.pg,
+        &state.qdrant,
+        &state.config.storage_root,
+        user_id,
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+/// GET /api/v1/admin/audit-log
+/// Returns recent forensic audit log entries for compliance & investigation review.
+pub async fn get_audit_log(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let _user_id = resolve_user(&headers, &state.pg).await?;
+    #[derive(Serialize, sqlx::FromRow)]
+    struct AuditRow {
+        id: i64,
+        user_id: String,
+        actor_ip: Option<String>,
+        action: String,
+        target_type: Option<String>,
+        target_id: Option<Uuid>,
+        metadata: Value,
+        created_at: chrono::DateTime<chrono::Utc>,
+    }
+
+    let rows = sqlx::query_as::<_, AuditRow>(
+        r#"
+        SELECT id, user_id, actor_ip, action, target_type, target_id, metadata, created_at
+        FROM audit_log
+        ORDER BY id DESC
+        LIMIT 200
+        "#,
+    )
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    Ok(Json(json!({ "entries": rows })))
 }
 
 /// POST /api/v1/admin/recompute-centroids
@@ -628,6 +724,254 @@ pub async fn recompute_centroids(
     Ok(Json(json!({
         "total_persons": total_persons,
         "updated_centroids": updated_centroids
+    })))
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct RescanProgress {
+    pub status: String,
+    pub total: usize,
+    pub processed: usize,
+    pub updated: usize,
+    pub failed: usize,
+    pub model_version: String,
+    pub stale_count: i64,
+    pub error: Option<String>,
+}
+
+fn rescan_store() -> &'static tokio::sync::RwLock<std::collections::HashMap<Uuid, RescanProgress>> {
+    static STORE: std::sync::OnceLock<
+        tokio::sync::RwLock<std::collections::HashMap<Uuid, RescanProgress>>,
+    > = std::sync::OnceLock::new();
+    STORE.get_or_init(|| tokio::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+async fn count_stale_faces(pool: &sqlx::PgPool, user_id: Uuid, model_version: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM faces WHERE user_id = $1 AND model_version IS DISTINCT FROM $2",
+    )
+    .bind(user_id)
+    .bind(model_version)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0)
+}
+
+pub async fn get_qdrant_rescan_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let active_model = state.ml.model_version().to_string();
+    let stale_count = count_stale_faces(state.pg.pool(), user_id, &active_model).await;
+    let guard = rescan_store().read().await;
+    let mut progress = guard.get(&user_id).cloned().unwrap_or_else(|| RescanProgress {
+        status: "idle".to_string(),
+        ..Default::default()
+    });
+    progress.model_version = active_model;
+    progress.stale_count = stale_count;
+    Ok(Json(json!(progress)))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RescanQuery {
+    pub only_stale: Option<bool>,
+}
+
+pub async fn start_qdrant_rescan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<RescanQuery>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let active_model = state.ml.model_version().to_string();
+    let only_stale = query.only_stale.unwrap_or(false);
+
+    {
+        let guard = rescan_store().read().await;
+        if let Some(curr) = guard.get(&user_id) {
+            if curr.status == "running" {
+                return Ok(Json(json!(curr)));
+            }
+        }
+    }
+
+    let rows: Vec<(Uuid, Uuid, Uuid, Uuid, String)> = if only_stale {
+        sqlx::query_as(
+            "SELECT id, qdrant_point_id, person_id, media_id, crop_path FROM faces WHERE user_id = $1 AND model_version IS DISTINCT FROM $2 ORDER BY created_at ASC",
+        )
+        .bind(user_id)
+        .bind(&active_model)
+        .fetch_all(state.pg.pool())
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT id, qdrant_point_id, person_id, media_id, crop_path FROM faces WHERE user_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(user_id)
+        .fetch_all(state.pg.pool())
+        .await?
+    };
+
+    let total = rows.len();
+    let stale_count = count_stale_faces(state.pg.pool(), user_id, &active_model).await;
+    let initial = RescanProgress {
+        status: if total == 0 {
+            "completed".to_string()
+        } else {
+            "running".to_string()
+        },
+        total,
+        processed: 0,
+        updated: 0,
+        failed: 0,
+        model_version: active_model.clone(),
+        stale_count,
+        error: None,
+    };
+
+    {
+        let mut guard = rescan_store().write().await;
+        guard.insert(user_id, initial.clone());
+    }
+
+    if total == 0 {
+        return Ok(Json(json!(initial)));
+    }
+
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let storage_root = state_bg.config.storage_root.clone();
+        let mut join_set = tokio::task::JoinSet::new();
+        let concurrency = 4usize;
+        let mut iter = rows.into_iter();
+
+        let spawn_one = |join_set: &mut tokio::task::JoinSet<bool>,
+                         row: (Uuid, Uuid, Uuid, Uuid, String)| {
+            let state_w = state_bg.clone();
+            let sr = storage_root.clone();
+            let model_v = active_model.clone();
+            join_set.spawn(async move {
+                let (face_id, qdrant_point_id, person_id, media_id, crop_path) = row;
+                let full_path = sr.join(&crop_path);
+                let ml = state_w.ml.clone();
+                let emb_res = tokio::task::spawn_blocking(move || -> AppResult<Vec<f32>> {
+                    let bytes = std::fs::read(&full_path)
+                        .map_err(|e| AppError::Ml(format!("Read crop failed: {e}")))?;
+                    let img = image::load_from_memory(&bytes)
+                        .map_err(|e| AppError::Ml(format!("Decode crop failed: {e}")))?;
+                    ml.embed_crop_image(&img)
+                })
+                .await;
+
+                match emb_res {
+                    Ok(Ok(embedding)) => {
+                        let upserted = state_w
+                            .qdrant
+                            .upsert_face(qdrant_point_id, user_id, person_id, media_id, embedding)
+                            .await
+                            .is_ok();
+                        if upserted {
+                            let _ = sqlx::query(
+                                "UPDATE faces SET model_version = $1 WHERE id = $2 AND user_id = $3",
+                            )
+                            .bind(&model_v)
+                            .bind(face_id)
+                            .bind(user_id)
+                            .execute(state_w.pg.pool())
+                            .await;
+                        }
+                        upserted
+                    }
+                    _ => false,
+                }
+            });
+        };
+
+        for _ in 0..concurrency {
+            if let Some(row) = iter.next() {
+                spawn_one(&mut join_set, row);
+            }
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            let ok = res.unwrap_or(false);
+            if let Some(row) = iter.next() {
+                spawn_one(&mut join_set, row);
+            }
+            let mut guard = rescan_store().write().await;
+            if let Some(p) = guard.get_mut(&user_id) {
+                p.processed += 1;
+                if ok {
+                    p.updated += 1;
+                    if p.stale_count > 0 {
+                        p.stale_count -= 1;
+                    }
+                } else {
+                    p.failed += 1;
+                }
+            }
+        }
+
+        let remaining_stale = count_stale_faces(state_bg.pg.pool(), user_id, &active_model).await;
+        let mut guard = rescan_store().write().await;
+        if let Some(p) = guard.get_mut(&user_id) {
+            p.stale_count = remaining_stale;
+            p.status = "completed".to_string();
+        }
+    });
+
+    Ok(Json(json!(initial)))
+}
+
+pub async fn reembed_single_face(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(face_id): axum::extract::Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let active_model = state.ml.model_version().to_string();
+
+    let row: Option<(Uuid, Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT qdrant_point_id, person_id, media_id, crop_path FROM faces WHERE id = $1 AND user_id = $2",
+    )
+    .bind(face_id)
+    .bind(user_id)
+    .fetch_optional(state.pg.pool())
+    .await?;
+
+    let (qdrant_point_id, person_id, media_id, crop_path) =
+        row.ok_or_else(|| AppError::NotFound("Face record not found".to_string()))?;
+
+    let full_path = state.config.storage_root.join(&crop_path);
+    let ml = state.ml.clone();
+    let embedding = tokio::task::spawn_blocking(move || -> AppResult<Vec<f32>> {
+        let bytes = std::fs::read(&full_path)
+            .map_err(|e| AppError::Ml(format!("Read crop failed: {e}")))?;
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| AppError::Ml(format!("Decode crop failed: {e}")))?;
+        ml.embed_crop_image(&img)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))??;
+
+    state
+        .qdrant
+        .upsert_face(qdrant_point_id, user_id, person_id, media_id, embedding)
+        .await?;
+
+    sqlx::query("UPDATE faces SET model_version = $1 WHERE id = $2 AND user_id = $3")
+        .bind(&active_model)
+        .bind(face_id)
+        .bind(user_id)
+        .execute(state.pg.pool())
+        .await?;
+
+    Ok(Json(json!({
+        "face_id": face_id,
+        "model_version": active_model,
+        "updated": true
     })))
 }
 

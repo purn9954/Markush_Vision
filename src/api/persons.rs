@@ -37,6 +37,7 @@ pub struct UpdatePersonBody {
     pub occupation: Option<String>,
     pub tags: Option<Vec<String>>,
     pub social_links: Option<Vec<SocialLink>>,
+    pub custom_fields: Option<Value>,
 }
 
 /// GET /api/v1/persons?q=...&limit=...&offset=...
@@ -215,6 +216,7 @@ pub async fn create_person_manual(
                     None,
                     None,
                     face.quality_score,
+                    state.ml.model_version(),
                 )
                 .await?;
         }
@@ -293,6 +295,19 @@ pub async fn update_person(
         .get_person(person_id, user_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
+
+    if let Some(ref cf) = body.custom_fields {
+        if cf.is_object() {
+            state
+                .pg
+                .update_person_custom_fields(person_id, user_id, cf)
+                .await?;
+        } else {
+            return Err(AppError::BadRequest(
+                "custom_fields must be a JSON object".to_string(),
+            ));
+        }
+    }
 
     let prev_links: Vec<SocialLink> = serde_json::from_str(&existing.social_links).unwrap_or_default();
     let prev_wiki_urls: std::collections::HashSet<String> = prev_links
@@ -520,6 +535,7 @@ pub async fn add_person_face_photos(
                     None,
                     None,
                     face.quality_score,
+                    state.ml.model_version(),
                 )
                 .await?;
 
@@ -684,6 +700,14 @@ pub async fn delete_face(
 ) -> AppResult<Json<Value>> {
     let user_id = resolve_user(&headers, &state.pg).await?;
 
+    let owner_person: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT person_id FROM faces WHERE id = $1 AND user_id = $2",
+    )
+    .bind(face_id)
+    .bind(user_id)
+    .fetch_optional(state.pg.pool())
+    .await?;
+
     let (qdrant_point_id, crop_path) = state
         .pg
         .delete_face(face_id, user_id)
@@ -693,7 +717,33 @@ pub async fn delete_face(
     state.qdrant.delete_points_by_ids(&[qdrant_point_id]).await?;
     let _ = state.storage.delete_file(&crop_path).await;
 
+    if let Some((pid,)) = owner_person {
+        spawn_recompute_centroid(state.pg.clone(), state.qdrant.clone(), user_id, pid);
+    }
+
     Ok(Json(json!({ "deleted_face_id": face_id })))
+}
+
+fn spawn_recompute_centroid(
+    pg: crate::db::PostgresRepo,
+    qdrant: crate::db::VectorRepo,
+    user_id: Uuid,
+    person_id: Uuid,
+) {
+    tokio::spawn(async move {
+        if let Ok(points) = sqlx::query_as::<_, (Uuid, f32)>(
+            "SELECT qdrant_point_id, quality_score FROM faces WHERE user_id = $1 AND person_id = $2",
+        )
+        .bind(user_id)
+        .bind(person_id)
+        .fetch_all(pg.pool())
+        .await
+        {
+            let _ = qdrant
+                .upsert_person_centroid(user_id, person_id, &points)
+                .await;
+        }
+    });
 }
 
 #[derive(Debug, Deserialize)]
@@ -739,6 +789,8 @@ pub async fn link_person(
             .qdrant
             .reassign_points_person(&point_ids, person_id)
             .await?;
+        spawn_recompute_centroid(state.pg.clone(), state.qdrant.clone(), user_id, person_id);
+        let _ = state.qdrant.delete_person_centroid(body.target_person_id).await;
     } else {
         let linked = state
             .pg
@@ -800,6 +852,8 @@ pub async fn merge_person(
         .qdrant
         .reassign_points_person(&point_ids, main_id)
         .await?;
+    spawn_recompute_centroid(state.pg.clone(), state.qdrant.clone(), user_id, main_id);
+    let _ = state.qdrant.delete_person_centroid(child_id).await;
 
     Ok(Json(json!({
         "main_person_id": main_id,
@@ -1088,4 +1142,293 @@ pub async fn auto_link_co_appearances(
     }
 
     Ok(Json(json!({ "linked_pairs_count": linked_count })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetPinBody {
+    pub pinned: bool,
+}
+
+/// GET /api/v1/persons/pinned
+/// Returns up to 6 pinned person profiles for the current tenant (synced across desktop & phone).
+pub async fn list_pinned_persons(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let rows = sqlx::query_as::<_, crate::db::postgres::PersonRecord>(
+        r#"
+        SELECT id, user_id, name, bio, about, location, occupation, tags, social_links,
+               primary_face_path, face_count, is_watchlist, watchlist_reason, created_at, updated_at
+        FROM persons
+        WHERE user_id = $1
+          AND is_pinned = TRUE
+          AND linked_to_person_id IS NULL
+        ORDER BY pinned_at ASC NULLS LAST, updated_at DESC
+        LIMIT 6
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let count = rows.len();
+    Ok(Json(json!({
+        "persons": rows,
+        "count": count,
+        "max": 6
+    })))
+}
+
+/// POST /api/v1/persons/:id/pin
+/// Pins or unpins a person profile to the Dashboard (max 6 allowed per tenant).
+pub async fn set_person_pinned(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+    Json(body): Json<SetPinBody>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let person = state
+        .pg
+        .get_resolved_person(person_id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
+
+    if body.pinned {
+        let already: Option<(bool,)> = sqlx::query_as(
+            "SELECT is_pinned FROM persons WHERE id = $1 AND user_id = $2",
+        )
+        .bind(person.id)
+        .bind(user_id)
+        .fetch_optional(state.pg.pool())
+        .await?;
+
+        if !matches!(already, Some((true,))) {
+            let (cnt,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*)::BIGINT FROM persons WHERE user_id = $1 AND is_pinned = TRUE AND linked_to_person_id IS NULL",
+            )
+            .bind(user_id)
+            .fetch_one(state.pg.pool())
+            .await?;
+
+            if cnt >= 6 {
+                return Err(AppError::BadRequest(
+                    "Maximum 6 pinned profiles allowed. Unpin one first.".to_string(),
+                ));
+            }
+        }
+
+        sqlx::query(
+            "UPDATE persons SET is_pinned = TRUE, pinned_at = COALESCE(pinned_at, NOW()) WHERE id = $1 AND user_id = $2",
+        )
+        .bind(person.id)
+        .bind(user_id)
+        .execute(state.pg.pool())
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE persons SET is_pinned = FALSE, pinned_at = NULL WHERE id = $1 AND user_id = $2",
+        )
+        .bind(person.id)
+        .bind(user_id)
+        .execute(state.pg.pool())
+        .await?;
+    }
+
+    let pinned_rows: Vec<(Uuid,)> = sqlx::query_as(
+        r#"
+        SELECT id FROM persons
+        WHERE user_id = $1 AND is_pinned = TRUE AND linked_to_person_id IS NULL
+        ORDER BY pinned_at ASC NULLS LAST, updated_at DESC
+        LIMIT 6
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let pinned_ids: Vec<Uuid> = pinned_rows.into_iter().map(|(id,)| id).collect();
+    Ok(Json(json!({
+        "pinned": body.pinned,
+        "count": pinned_ids.len(),
+        "max": 6,
+        "pinned_ids": pinned_ids
+    })))
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct GraphNodeDto {
+    pub id: Uuid,
+    pub name: String,
+    pub photo: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct GraphLinkDto {
+    pub source: Uuid,
+    pub target: Uuid,
+    pub weight: i64,
+}
+
+/// GET /api/v1/persons/:id/graph
+/// Returns a force-directed graph of all persons co-appearing in the same media_id as the target person.
+pub async fn get_person_graph(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let center = state
+        .pg
+        .get_person(person_id, user_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Person {person_id} not found")))?;
+
+    let rows: Vec<(Uuid, Option<String>, String, i64)> = sqlx::query_as(
+        r#"
+        SELECT p.id, p.name, p.primary_face_path, COUNT(DISTINCT f1.media_id)::bigint AS weight
+        FROM faces f1
+        JOIN faces f2 ON f1.media_id = f2.media_id
+        JOIN persons p ON p.id = f2.person_id
+        WHERE f1.person_id = $1
+          AND f2.person_id <> $1
+          AND f1.user_id = $2
+          AND p.linked_to_person_id IS NULL
+        GROUP BY p.id, p.name, p.primary_face_path
+        ORDER BY weight DESC
+        LIMIT 60
+        "#,
+    )
+    .bind(person_id)
+    .bind(user_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let to_photo_url = |path: &str| -> String {
+        if path.is_empty() {
+            String::new()
+        } else {
+            format!("/api/v1/storage/{path}")
+        }
+    };
+
+    let mut nodes = Vec::with_capacity(rows.len() + 1);
+    nodes.push(GraphNodeDto {
+        id: center.id,
+        name: center.name.unwrap_or_else(|| "Unnamed Subject".to_string()),
+        photo: to_photo_url(&center.primary_face_path),
+    });
+
+    let mut links = Vec::with_capacity(rows.len());
+    for (other_id, other_name, other_photo, weight) in rows {
+        nodes.push(GraphNodeDto {
+            id: other_id,
+            name: other_name.unwrap_or_else(|| "Unnamed Subject".to_string()),
+            photo: to_photo_url(&other_photo),
+        });
+        links.push(GraphLinkDto {
+            source: center.id,
+            target: other_id,
+            weight,
+        });
+    }
+
+    Ok(Json(json!({
+        "nodes": nodes,
+        "links": links
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkDeleteBody {
+    pub ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkMergeBody {
+    pub ids: Vec<Uuid>,
+    pub target_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CustomFieldSchemaBody {
+    pub fields: Vec<String>,
+}
+
+/// POST /api/v1/persons/bulk-delete
+pub async fn bulk_delete_persons(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<BulkDeleteBody>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let (deleted_count, point_ids, crop_paths) =
+        state.pg.bulk_delete_persons(user_id, &body.ids).await?;
+
+    if !point_ids.is_empty() {
+        let _ = state.qdrant.delete_points_by_ids(&point_ids).await;
+    }
+    for id in &body.ids {
+        let _ = state.qdrant.delete_person_centroid(*id).await;
+    }
+    for path in crop_paths {
+        let _ = state.storage.delete_file(&path).await;
+    }
+
+    Ok(Json(json!({
+        "deleted": deleted_count
+    })))
+}
+
+/// POST /api/v1/persons/bulk-merge
+pub async fn bulk_merge_persons(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<BulkMergeBody>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let point_ids = state
+        .pg
+        .bulk_merge_persons(user_id, &body.ids, body.target_id)
+        .await?;
+
+    if !point_ids.is_empty() {
+        state
+            .qdrant
+            .reassign_points_person(&point_ids, body.target_id)
+            .await?;
+    }
+    for id in &body.ids {
+        if *id != body.target_id {
+            let _ = state.qdrant.delete_person_centroid(*id).await;
+        }
+    }
+    spawn_recompute_centroid(state.pg.clone(), state.qdrant.clone(), user_id, body.target_id);
+
+    Ok(Json(json!({
+        "target_id": body.target_id,
+        "merged_count": body.ids.iter().filter(|id| **id != body.target_id).count()
+    })))
+}
+
+/// GET /api/v1/settings/custom-fields
+pub async fn get_custom_field_schema(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let _user_id = resolve_user(&headers, &state.pg).await?;
+    let fields = state.pg.get_custom_field_schema().await?;
+    Ok(Json(json!({ "fields": fields })))
+}
+
+/// POST /api/v1/settings/custom-fields
+pub async fn set_custom_field_schema(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CustomFieldSchemaBody>,
+) -> AppResult<Json<Value>> {
+    let _user_id = resolve_user(&headers, &state.pg).await?;
+    let fields = state.pg.set_custom_field_schema(&body.fields).await?;
+    Ok(Json(json!({ "fields": fields })))
 }

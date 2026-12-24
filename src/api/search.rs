@@ -11,9 +11,9 @@ use serde_json::{json, Value};
 use crate::api::{resolve_user, AppState};
 use crate::error::{AppError, AppResult};
 use crate::ml::detector::DetectConfig;
-use crate::ml::exif::{load_oriented_image, open_oriented_image};
-use crate::ml::ExtractedFace;
-use crate::video::{extract_frame_paths, upsert_best_video_track, TrackObservation, VideoFaceTrack};
+use crate::ml::exif::load_oriented_image;
+use crate::ml::{ExtractedFace, PipelineOptions};
+use crate::video::{process_video_streaming, TrackObservation};
 
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -67,25 +67,32 @@ pub async fn search_by_face(
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut filename = String::from("query.jpg");
     let mut content_type: Option<String> = None;
+    let mut is_live_mode = false;
 
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::BadRequest(format!("Multipart error: {e}")))?
     {
-        if field.name() == Some("file") {
-            if let Some(name) = field.file_name() {
-                filename = name.to_string();
+        match field.name() {
+            Some("file") => {
+                if let Some(name) = field.file_name() {
+                    filename = name.to_string();
+                }
+                if let Some(ct) = field.content_type() {
+                    content_type = Some(ct.to_string());
+                }
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::BadRequest(format!("Failed reading file: {e}")))?;
+                file_bytes = Some(bytes.to_vec());
             }
-            if let Some(ct) = field.content_type() {
-                content_type = Some(ct.to_string());
+            Some("live_mode") => {
+                let txt = field.text().await.unwrap_or_default();
+                is_live_mode = txt.trim().eq_ignore_ascii_case("true") || txt.trim() == "1";
             }
-            let bytes = field
-                .bytes()
-                .await
-                .map_err(|e| AppError::BadRequest(format!("Failed reading file: {e}")))?;
-            file_bytes = Some(bytes.to_vec());
-            break;
+            _ => {}
         }
     }
 
@@ -130,33 +137,24 @@ pub async fn search_by_face(
             .map_err(|e| AppError::Video(format!("Failed to create temp video file: {e}")))?;
         std::io::Write::write_all(&mut temp_video, &bytes)?;
 
-        let (_frame_dir, frame_paths) =
-            extract_frame_paths(temp_video.path(), sample_fps).await?;
-        frames_analyzed = frame_paths.len();
+        let stream_res = process_video_streaming(
+            temp_video.path(),
+            sample_fps,
+            Arc::clone(&state.ml),
+            detect_cfg,
+            dedup_threshold,
+            PipelineOptions {
+                crowd_mode,
+                is_live_mode,
+            },
+            is_live_mode,
+        )
+        .await?;
+        frames_analyzed = stream_res.frames_analyzed;
+        frame_dims = stream_res.frame_dims;
 
-        let mut tracks: Vec<VideoFaceTrack> = Vec::new();
-        for (ts, frame_path) in frame_paths {
-            let ml = Arc::clone(&state.ml);
-            let fp_clone = frame_path.clone();
-            let (w, h, faces) =
-                tokio::task::spawn_blocking(move || -> AppResult<(u32, u32, Vec<ExtractedFace>)> {
-                    let img = open_oriented_image(&fp_clone)?;
-                    let (w, h) = (img.width(), img.height());
-                    let found = ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)?;
-                    Ok((w, h, found))
-                })
-                .await
-                .map_err(|e| AppError::Internal(e.into()))??;
-
-            if frame_dims.is_none() {
-                frame_dims = Some((w, h));
-            }
-            for face in faces {
-                upsert_best_video_track(&mut tracks, face, ts, &frame_path, dedup_threshold);
-            }
-        }
-
-        tracks
+        stream_res
+            .tracks
             .into_iter()
             .map(|t| {
                 let mean_emb = t.track_mean_embedding();
@@ -171,11 +169,15 @@ pub async fn search_by_face(
             .collect()
     } else {
         let ml = Arc::clone(&state.ml);
+        let opts = PipelineOptions {
+            crowd_mode,
+            is_live_mode,
+        };
         let (w, h, extracted) =
             tokio::task::spawn_blocking(move || -> AppResult<(u32, u32, Vec<ExtractedFace>)> {
                 let img = load_oriented_image(&bytes)?;
                 let (w, h) = (img.width(), img.height());
-                let found = ml.process_image_with_options(&img, Some(&detect_cfg), crowd_mode)?;
+                let found = ml.process_image_full(&img, Some(&detect_cfg), opts)?;
                 Ok((w, h, found))
             })
             .await
@@ -220,8 +222,10 @@ pub async fn search_by_face(
 
         results.push(json!({
             "bbox": item.face.bbox,
+            "person_bbox": item.face.person_bbox,
             "det_confidence": item.face.confidence,
             "quality_score": item.face.quality_score,
+            "blur_score": item.face.blur_score,
             "frame_timestamp_ms": item.frame_timestamp_ms,
             "observations": item.observations,
             "crop_data_url": crop_data_url,
@@ -255,15 +259,15 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// POST /api/v1/search/compare
-/// 1:1 Face Verification: compare two uploaded photos and/or existing person profiles
-/// without indexing anything into PostgreSQL or Qdrant.
+/// 1:1 / N:M Face Verification: compare one or multiple uploaded photos and/or existing person profiles
+/// on Side A and Side B without indexing anything into PostgreSQL or Qdrant.
 pub async fn compare_faces(
     State(state): State<AppState>,
     headers: HeaderMap,
     mut multipart: Multipart,
 ) -> AppResult<Json<Value>> {
     let user_id = resolve_user(&headers, &state.pg).await?;
-    let (detect_cfg, match_threshold) = {
+    let (detect_cfg, match_threshold, crowd_mode) = {
         let s = state.settings.read().await;
         (
             DetectConfig {
@@ -272,48 +276,60 @@ pub async fn compare_faces(
                 min_face_size: s.min_face_size_px,
             },
             s.face_match_threshold,
+            s.crowd_recall_mode,
         )
     };
 
-    let mut file_a: Option<Vec<u8>> = None;
-    let mut file_b: Option<Vec<u8>> = None;
-    let mut person_id_a: Option<uuid::Uuid> = None;
-    let mut person_id_b: Option<uuid::Uuid> = None;
+    let mut files_a: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut files_b: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut person_ids_a: Vec<uuid::Uuid> = Vec::new();
+    let mut person_ids_b: Vec<uuid::Uuid> = Vec::new();
 
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::BadRequest(format!("Multipart error: {e}")))?
     {
+        let fname = field.file_name().map(|s| s.to_string());
         match field.name() {
-            Some("file_a") => {
+            Some("file_a") | Some("files_a") => {
                 let bytes = field
                     .bytes()
                     .await
                     .map_err(|e| AppError::BadRequest(format!("Failed reading file_a: {e}")))?;
                 if !bytes.is_empty() {
-                    file_a = Some(bytes.to_vec());
+                    let label = fname.unwrap_or_else(|| format!("Photo A{}", files_a.len() + 1));
+                    files_a.push((label, bytes.to_vec()));
                 }
             }
-            Some("file_b") => {
+            Some("file_b") | Some("files_b") => {
                 let bytes = field
                     .bytes()
                     .await
                     .map_err(|e| AppError::BadRequest(format!("Failed reading file_b: {e}")))?;
                 if !bytes.is_empty() {
-                    file_b = Some(bytes.to_vec());
+                    let label = fname.unwrap_or_else(|| format!("Photo B{}", files_b.len() + 1));
+                    files_b.push((label, bytes.to_vec()));
                 }
             }
-            Some("person_id_a") => {
+            Some("person_id_a") | Some("person_ids_a") => {
                 let txt = field.text().await.unwrap_or_default();
-                if let Ok(uid) = uuid::Uuid::parse_str(txt.trim()) {
-                    person_id_a = Some(uid);
+                for part in txt.split(',') {
+                    if let Ok(uid) = uuid::Uuid::parse_str(part.trim()) {
+                        if !person_ids_a.contains(&uid) {
+                            person_ids_a.push(uid);
+                        }
+                    }
                 }
             }
-            Some("person_id_b") => {
+            Some("person_id_b") | Some("person_ids_b") => {
                 let txt = field.text().await.unwrap_or_default();
-                if let Ok(uid) = uuid::Uuid::parse_str(txt.trim()) {
-                    person_id_b = Some(uid);
+                for part in txt.split(',') {
+                    if let Ok(uid) = uuid::Uuid::parse_str(part.trim()) {
+                        if !person_ids_b.contains(&uid) {
+                            person_ids_b.push(uid);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -322,9 +338,15 @@ pub async fn compare_faces(
 
     struct CompareSideFace {
         label: String,
+        source_kind: &'static str,
+        source_index: usize,
+        source_name: String,
         crop_url: String,
         det_confidence: f32,
+        quality_score: f32,
         bbox: [f32; 4],
+        image_width: u32,
+        image_height: u32,
         embedding: Vec<f32>,
     }
 
@@ -332,33 +354,50 @@ pub async fn compare_faces(
         state: &AppState,
         user_id: uuid::Uuid,
         detect_cfg: DetectConfig,
-        file_bytes: Option<Vec<u8>>,
-        person_id: Option<uuid::Uuid>,
+        crowd_mode: bool,
+        files: Vec<(String, Vec<u8>)>,
+        person_ids: Vec<uuid::Uuid>,
         side_label: &str,
     ) -> AppResult<Vec<CompareSideFace>> {
-        if let Some(bytes) = file_bytes {
-            let ml = Arc::clone(&state.ml);
-            let faces = tokio::task::spawn_blocking(move || -> AppResult<Vec<ExtractedFace>> {
-                let img = load_oriented_image(&bytes)?;
-                ml.process_image_with_config(&img, Some(&detect_cfg))
-            })
-            .await
-            .map_err(|e| AppError::Ml(format!("Task join error: {e}")))??;
-
-            return Ok(faces
-                .into_iter()
-                .enumerate()
-                .map(|(idx, f)| CompareSideFace {
-                    label: format!("{side_label}-FACE-{}", idx + 1),
-                    crop_url: format!("data:image/jpeg;base64,{}", encode_base64(&f.crop_jpeg)),
-                    det_confidence: f.confidence,
-                    bbox: f.bbox,
-                    embedding: f.embedding,
-                })
-                .collect());
+        if files.is_empty() && person_ids.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "Missing image or person for Side {side_label}"
+            )));
         }
 
-        if let Some(pid) = person_id {
+        let mut out = Vec::new();
+
+        for (file_idx, (filename, bytes)) in files.into_iter().enumerate() {
+            let ml = Arc::clone(&state.ml);
+            let cfg_clone = detect_cfg.clone();
+            let (w, h, faces) =
+                tokio::task::spawn_blocking(move || -> AppResult<(u32, u32, Vec<ExtractedFace>)> {
+                    let img = load_oriented_image(&bytes)?;
+                    let (w, h) = (img.width(), img.height());
+                    let found = ml.process_image_with_options(&img, Some(&cfg_clone), crowd_mode)?;
+                    Ok((w, h, found))
+                })
+                .await
+                .map_err(|e| AppError::Ml(format!("Task join error: {e}")))??;
+
+            for (face_idx, f) in faces.into_iter().enumerate() {
+                out.push(CompareSideFace {
+                    label: format!("{side_label}{}-F{}", file_idx + 1, face_idx + 1),
+                    source_kind: "file",
+                    source_index: file_idx,
+                    source_name: filename.clone(),
+                    crop_url: format!("data:image/jpeg;base64,{}", encode_base64(&f.crop_jpeg)),
+                    det_confidence: f.confidence,
+                    quality_score: f.quality_score,
+                    bbox: f.bbox,
+                    image_width: w,
+                    image_height: h,
+                    embedding: f.embedding,
+                });
+            }
+        }
+
+        for (p_idx, pid) in person_ids.into_iter().enumerate() {
             let person = state
                 .pg
                 .get_resolved_person(pid, user_id)
@@ -377,20 +416,47 @@ pub async fn compare_faces(
                 .cloned()
                 .ok_or_else(|| AppError::NotFound("Embedding not found in Qdrant".to_string()))?;
 
-            return Ok(vec![CompareSideFace {
-                label: person.name.unwrap_or_else(|| format!("Person {}", person.id)),
+            let pname = person
+                .name
+                .unwrap_or_else(|| format!("Person {}", person.id));
+            out.push(CompareSideFace {
+                label: pname.clone(),
+                source_kind: "person",
+                source_index: p_idx,
+                source_name: pname,
                 crop_url: format!("/storage/{}", person.primary_face_path),
                 det_confidence: face.det_confidence,
+                quality_score: face.quality_score,
                 bbox: [face.bbox_x1, face.bbox_y1, face.bbox_x2, face.bbox_y2],
+                image_width: 0,
+                image_height: 0,
                 embedding: emb,
-            }]);
+            });
         }
 
-        Err(AppError::BadRequest(format!("Missing image or person for {side_label}")))
+        Ok(out)
     }
 
-    let faces_a = resolve_side(&state, user_id, detect_cfg, file_a, person_id_a, "A").await?;
-    let faces_b = resolve_side(&state, user_id, detect_cfg, file_b, person_id_b, "B").await?;
+    let faces_a = resolve_side(
+        &state,
+        user_id,
+        detect_cfg.clone(),
+        crowd_mode,
+        files_a,
+        person_ids_a,
+        "A",
+    )
+    .await?;
+    let faces_b = resolve_side(
+        &state,
+        user_id,
+        detect_cfg,
+        crowd_mode,
+        files_b,
+        person_ids_b,
+        "B",
+    )
+    .await?;
 
     if faces_a.is_empty() || faces_b.is_empty() {
         return Err(AppError::BadRequest(
@@ -423,9 +489,15 @@ pub async fn compare_faces(
                 json!({
                     "index": i,
                     "label": f.label,
+                    "source_kind": f.source_kind,
+                    "source_index": f.source_index,
+                    "source_name": f.source_name,
                     "crop_url": f.crop_url,
                     "det_confidence": f.det_confidence,
-                    "bbox": f.bbox
+                    "quality_score": f.quality_score,
+                    "bbox": f.bbox,
+                    "image_width": f.image_width,
+                    "image_height": f.image_height
                 })
             })
             .collect()

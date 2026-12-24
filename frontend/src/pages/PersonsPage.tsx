@@ -5,6 +5,8 @@ import {
   DuplicateSuggestion,
   PersonRecord,
   autoLinkCoAppearances,
+  bulkDeletePersons,
+  bulkMergePersons,
   deletePerson,
   discoverCoAppearances,
   linkPersonById,
@@ -14,7 +16,7 @@ import {
   suggestDuplicates,
 } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
-import { SkeletonGrid } from "../components/SkeletonGrid";
+import { EmptyState, SkeletonGrid } from "../components/ui/Primitives";
 import { useUi } from "../components/ToastContext";
 
 type FilterMode = "all" | "named" | "unnamed" | "with_bio";
@@ -118,9 +120,7 @@ export function PersonsPage({ userId }: { userId: string }) {
     setConfirmState(null);
     setBulkBusy(true);
     try {
-      for (const id of selectedIds) {
-        await deletePerson(userId, id);
-      }
+      await bulkDeletePersons(userId, selectedIds);
       setPersons((prev) => prev.filter((p) => !selectedIds.includes(p.id)));
       setSelectedIds([]);
       notify(`Deleted ${selectedIds.length} profile(s)`, "ok");
@@ -255,9 +255,7 @@ export function PersonsPage({ userId }: { userId: string }) {
     setBulkBusy(true);
     const [mainId, ...childIds] = selectedIds;
     try {
-      for (const cid of childIds) {
-        await mergePersons(userId, mainId, cid);
-      }
+      await bulkMergePersons(userId, selectedIds, mainId);
       const addedFaces = persons
         .filter((p) => childIds.includes(p.id))
         .reduce((acc, p) => acc + p.face_count, 0);
@@ -275,13 +273,53 @@ export function PersonsPage({ userId }: { userId: string }) {
     }
   }
 
+  function handleBulkExportPdf() {
+    if (selectedIds.length === 0) return;
+    const selected = persons.filter((p) => selectedIds.includes(p.id));
+    const win = window.open("", "_blank");
+    if (!win) {
+      notify("Please allow pop-ups to export PDF.", "err");
+      return;
+    }
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const cardsHtml = selected
+      .map((p) => {
+        const cfEntries = Object.entries(p.custom_fields || {}).filter(([, v]) => v);
+        const cfHtml = cfEntries.length
+          ? `<div style="margin-top:6px;font-size:11px;color:#334155;">${cfEntries
+              .map(([k, v]) => `<strong>${esc(k)}:</strong> ${esc(String(v))}`)
+              .join(" &middot; ")}</div>`
+          : "";
+        return `
+          <div style="border:1px solid #cbd5e1;border-radius:6px;padding:12px;margin-bottom:12px;display:flex;gap:14px;page-break-inside:avoid;">
+            <img src="${esc(storageUrl(p.primary_face_path))}" style="width:76px;height:76px;object-fit:cover;border-radius:6px;border:1px solid #94a3b8;" />
+            <div style="flex:1;">
+              <div style="font-size:15px;font-weight:700;color:#0f172a;">${esc(p.name || "Unnamed Subject")}</div>
+              <div style="font-size:11px;color:#64748b;margin-top:2px;">ID: ${esc(p.id)} &middot; ${p.face_count} appearance(s)</div>
+              ${p.occupation || p.location ? `<div style="font-size:12px;color:#334155;margin-top:4px;">${esc([p.occupation, p.location].filter(Boolean).join(" · "))}</div>` : ""}
+              ${p.bio ? `<div style="font-size:12px;color:#1e293b;margin-top:4px;">${esc(p.bio)}</div>` : ""}
+              ${cfHtml}
+            </div>
+          </div>`;
+      })
+      .join("");
+    win.document.write(`<!doctype html><html><head><title>Selected Subjects Dossier</title></head><body style="font-family:system-ui,sans-serif;padding:24px;max-width:820px;margin:0 auto;">
+      <h1 style="margin:0 0 4px;">Markush Vision — Bulk Subject Dossier</h1>
+      <p style="color:#64748b;font-size:12px;margin:0 0 18px;">Exported ${selected.length} selected profile(s) &middot; ${new Date().toLocaleString()}</p>
+      ${cardsHtml}
+      <script>setTimeout(() => window.print(), 400);</script>
+    </body></html>`);
+    win.document.close();
+  }
+
   function handleBulkDelete() {
     if (selectedIds.length === 0) return;
     setConfirmState({ kind: "bulk" });
   }
 
   return (
-    <div>
+    <div className="archive-scope">
       <ConfirmDialog
         open={confirmState !== null}
         title={confirmState?.kind === "bulk" ? "Delete Selected Profiles?" : "Delete Person Profile?"}
@@ -581,9 +619,10 @@ export function PersonsPage({ userId }: { userId: string }) {
       {loading ? (
         <SkeletonGrid count={8} />
       ) : filtered.length === 0 ? (
-        <div className="card" style={{ color: "var(--muted)" }}>
-          No person profiles match this filter.
-        </div>
+        <EmptyState
+          title="No person profiles match this filter"
+          description="Try clearing the search query or switch filter chips."
+        />
       ) : view === "grid" ? (
         <div className="grid">
           {filtered.map((p) => {
@@ -622,16 +661,47 @@ export function PersonsPage({ userId }: { userId: string }) {
                   onDrop={(e) => void handleDropMerge(e, p)}
                 >
                   {p.primary_face_path ? (
-                    <img src={storageUrl(p.primary_face_path)} alt={p.name ?? "Unknown"} />
+                    <img
+                      src={storageUrl(p.primary_face_path)}
+                      alt={p.name ?? "Unknown"}
+                      loading="lazy"
+                      style={{ aspectRatio: "4 / 5", width: "100%", objectFit: "cover" }}
+                    />
                   ) : (
-                    <div className="person-placeholder">No photo</div>
+                    <div className="person-placeholder" style={{ aspectRatio: "4 / 5" }}>
+                      No photo
+                    </div>
                   )}
                   <div className="person-meta">
-                    <div className="person-name">{p.name ?? "Unnamed Person"}</div>
+                    <div className="person-name" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {p.name ?? "Unnamed Person"}
+                      </span>
+                      {p.is_watchlist && (
+                        <span className="badge" style={{ color: "#FF5263", borderColor: "rgba(255,82,99,0.5)", fontSize: "0.62rem" }}>
+                          WATCHLIST
+                        </span>
+                      )}
+                    </div>
                     <div className="person-sub">
                       {p.face_count} {p.face_count === 1 ? "appearance" : "appearances"}
                       {p.location ? ` · ${p.location}` : ""}
                     </div>
+                    {p.bio && (
+                      <div
+                        style={{
+                          fontSize: "0.75rem",
+                          color: "var(--muted)",
+                          marginTop: 4,
+                          display: "-webkit-box",
+                          WebkitLineClamp: 3,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden",
+                        }}
+                      >
+                        {p.bio}
+                      </div>
+                    )}
                     {p.tags.length > 0 && (
                       <div className="tag-row">
                         {p.tags.slice(0, 3).map((t) => (
@@ -736,9 +806,16 @@ export function PersonsPage({ userId }: { userId: string }) {
               disabled={bulkBusy}
               onClick={() => void handleBulkMerge()}
             >
-              Merge Selected into One
+              Merge Selected
             </button>
           )}
+          <button
+            className="btn btn-secondary"
+            disabled={bulkBusy}
+            onClick={handleBulkExportPdf}
+          >
+            Export to PDF
+          </button>
           <button
             className="btn btn-secondary"
             style={{ color: "#fca5a5" }}

@@ -180,6 +180,9 @@ export function MatchPage({ userId }: { userId: string }) {
   const [savingEdit, setSavingEdit] = useState(false);
   const [savedIds, setSavedIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+  const [resultPage, setResultPage] = useState(1);
+  const RESULT_PAGE_SIZE = 12;
+  const cancelBatchRef = useRef(false);
   const videoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
 
   async function handleFiles(fileList: FileList | null) {
@@ -192,10 +195,15 @@ export function MatchPage({ userId }: { userId: string }) {
       return;
     }
 
+    cancelBatchRef.current = false;
     setMatching(true);
     setGlobalLoading(true);
     setError(null);
+    items.forEach((old) => {
+      if (old.previewUrl) URL.revokeObjectURL(old.previewUrl);
+    });
     setItems([]);
+    setResultPage(1);
     setSelectedFaceByItem({});
     setEditingPerson(null);
     setProgress({ done: 0, total: files.length });
@@ -208,6 +216,7 @@ export function MatchPage({ userId }: { userId: string }) {
 
     async function worker() {
       while (true) {
+        if (cancelBatchRef.current) break;
         const idx = cursor++;
         if (idx >= files.length) break;
         const file = files[idx];
@@ -244,21 +253,24 @@ export function MatchPage({ userId }: { userId: string }) {
 
     try {
       await Promise.all(Array.from({ length: concurrency }, () => worker()));
-      setItems(results);
+      const completed = results.filter(Boolean);
+      setItems(completed);
       const initialSel: Record<string, number | null> = {};
-      results.forEach((r) => {
+      completed.forEach((r) => {
         initialSel[r.id] = r.faces.length > 0 ? 0 : null;
       });
       setSelectedFaceByItem(initialSel);
 
-      const totalFaces = results.reduce((sum, r) => sum + r.faces.length, 0);
-      const totalMatched = results.reduce(
+      const totalFaces = completed.reduce((sum, r) => sum + r.faces.length, 0);
+      const totalMatched = completed.reduce(
         (sum, r) => sum + r.faces.filter((f) => f.matches.length > 0).length,
         0
       );
       notify(
-        `Processed ${files.length} file(s) · ${totalFaces} face(s) · ${totalMatched} matched`,
-        "ok"
+        cancelBatchRef.current
+          ? `Cancelled · Kept ${completed.length} / ${files.length} file(s) · ${totalFaces} face(s)`
+          : `Processed ${completed.length} file(s) · ${totalFaces} face(s) · ${totalMatched} matched`,
+        cancelBatchRef.current ? "info" : "ok"
       );
     } catch (e) {
       const msg = (e as Error).message;
@@ -446,7 +458,7 @@ export function MatchPage({ userId }: { userId: string }) {
   const pct = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
 
   return (
-    <div>
+    <div className="archive-scope">
       <div
         style={{
           display: "flex",
@@ -461,6 +473,11 @@ export function MatchPage({ userId }: { userId: string }) {
           <h2 style={{ margin: 0 }}>Face Match Workstation</h2>
           <div style={{ color: "var(--muted)", fontSize: "0.85rem", marginTop: 3 }}>
             Clean photo/video viewport on the left · Full matched person details &amp; quick edit on the right.
+          </div>
+          <div className="mono" style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 6, fontSize: "0.72rem" }}>
+            <span style={{ color: "#34D399" }}>■ Above Threshold</span>
+            <span style={{ color: "#FBBF24" }}>■ Borderline (35–48%)</span>
+            <span style={{ color: "#F87171" }}>■ Below Threshold</span>
           </div>
         </div>
         {items.length > 0 && !matching && (
@@ -562,11 +579,24 @@ export function MatchPage({ userId }: { userId: string }) {
 
           {matching && progress.total > 1 && (
             <div style={{ marginTop: 14 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.8rem", marginBottom: 6 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: "0.8rem", marginBottom: 6, gap: 8 }}>
                 <span>Batch Progress</span>
-                <span className="mono">
-                  {progress.done} / {progress.total} ({pct}%)
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span className="mono">
+                    {progress.done} / {progress.total} ({pct}%)
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    style={{ padding: "3px 10px", fontSize: "0.75rem" }}
+                    onClick={() => {
+                      cancelBatchRef.current = true;
+                      notify("Stopping batch after active files complete...", "info");
+                    }}
+                  >
+                    Cancel Batch
+                  </button>
+                </div>
               </div>
               <div className="progress-track">
                 <div className="progress-fill" style={{ width: `${pct}%` }} />
@@ -576,7 +606,14 @@ export function MatchPage({ userId }: { userId: string }) {
         </div>
       )}
 
-      {matching && <FaceScanLoader previewUrl={activePreview} mode="match" />}
+      {matching && (
+        <FaceScanLoader
+          previewUrl={activePreview}
+          mode="match"
+          currentFileIndex={progress.done}
+          totalFiles={progress.total}
+        />
+      )}
 
       {!matching && items.length > 0 && (
         <>
@@ -677,7 +714,7 @@ export function MatchPage({ userId }: { userId: string }) {
       {!matching && items.length === 0 && sourceTab === "files" && (
         <EmptyState
           title="No media analyzed yet"
-          description="Upload one or more photos or videos above, or switch to Live Camera Feed to run SCRFD detection and ArcFace 512-D Qdrant similarity search."
+          description="Upload one or more photos or videos above, or switch to Live Camera Feed to run SCRFD detection and AdaFace 512-D Qdrant similarity search."
         />
       )}
 
@@ -801,9 +838,51 @@ export function MatchPage({ userId }: { userId: string }) {
       )}
 
       {/* 2-Column Side-by-Side View: Left = Clean Photo/Video | Right = Person Details */}
+      {!matching && viewMode === "split" && items.length > RESULT_PAGE_SIZE && (
+        <div
+          className="card"
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 10,
+            padding: "10px 14px",
+          }}
+        >
+          <span className="mono" style={{ fontSize: "0.8rem", color: "var(--muted)" }}>
+            Showing {(resultPage - 1) * RESULT_PAGE_SIZE + 1}–{Math.min(resultPage * RESULT_PAGE_SIZE, items.length)} of {items.length} files
+          </span>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: "4px 10px", fontSize: "0.78rem" }}
+              disabled={resultPage <= 1}
+              onClick={() => setResultPage((p) => Math.max(1, p - 1))}
+            >
+              ← Prev
+            </button>
+            <span className="mono" style={{ fontSize: "0.8rem" }}>
+              Page {resultPage} / {Math.ceil(items.length / RESULT_PAGE_SIZE)}
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: "4px 10px", fontSize: "0.78rem" }}
+              disabled={resultPage * RESULT_PAGE_SIZE >= items.length}
+              onClick={() => setResultPage((p) => p + 1)}
+            >
+              Next →
+            </button>
+          </div>
+        </div>
+      )}
       {!matching &&
         viewMode === "split" &&
-        items.map((item) => {
+        items
+          .slice((resultPage - 1) * RESULT_PAGE_SIZE, resultPage * RESULT_PAGE_SIZE)
+          .map((item) => {
           const selectedIdx = selectedFaceByItem[item.id] ?? null;
 
           let visibleFaces = item.faces
@@ -908,7 +987,9 @@ export function MatchPage({ userId }: { userId: string }) {
                       alt={item.filename}
                       faces={item.faces.map((f) => ({
                         bbox: f.bbox,
+                        person_bbox: f.person_bbox,
                         det_confidence: f.det_confidence,
+                        blur_score: f.blur_score,
                         matched: f.matches.length > 0,
                       }))}
                       selectedIdx={activeFaceObj?.idx ?? null}

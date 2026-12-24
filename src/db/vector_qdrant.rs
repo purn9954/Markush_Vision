@@ -73,18 +73,26 @@ impl VectorRepo {
                 )
                 .await
                 .map_err(|e| AppError::VectorDb(e.to_string()))?;
-
-            self.client
-                .create_field_index(
-                    CreateFieldIndexCollectionBuilder::new(
-                        &self.collection,
-                        "user_id",
-                        FieldType::Keyword,
-                    ),
-                )
-                .await
-                .map_err(|e| AppError::VectorDb(e.to_string()))?;
         }
+
+        // Ensure keyword payload indexes on both `user_id` and `person_id` (safe on existing collections)
+        let _ = self
+            .client
+            .create_field_index(CreateFieldIndexCollectionBuilder::new(
+                &self.collection,
+                "user_id",
+                FieldType::Keyword,
+            ))
+            .await;
+
+        let _ = self
+            .client
+            .create_field_index(CreateFieldIndexCollectionBuilder::new(
+                &self.collection,
+                "person_id",
+                FieldType::Keyword,
+            ))
+            .await;
 
         Ok(())
     }
@@ -210,6 +218,8 @@ impl VectorRepo {
         let fetch_limit = (limit.saturating_mul(2)).max(10);
 
         let search_params = SearchParamsBuilder::default()
+            .hnsw_ef(128)
+            .exact(false)
             .quantization(
                 QuantizationSearchParamsBuilder::default()
                     .rescore(true)

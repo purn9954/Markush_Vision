@@ -5,6 +5,7 @@ import {
   listMedia,
   mediaFileUrl,
   reprocessMedia,
+  verifyMediaHash,
 } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { MediaViewerModal } from "../components/MediaViewerModal";
@@ -155,7 +156,7 @@ export function MediaGalleryPage({ userId }: { userId: string }) {
   }
 
   return (
-    <div>
+    <div className="archive-scope">
       <ConfirmDialog
         open={confirmState !== null}
         title={confirmState?.kind === "bulk" ? "Delete Selected Media?" : "Delete Media File?"}
@@ -282,6 +283,33 @@ export function MediaGalleryPage({ userId }: { userId: string }) {
                         onClick={() => setViewingIdx(idx)}
                       >
                         View
+                      </button>
+                      <button
+                        className="btn btn-secondary"
+                        style={{ padding: "4px 8px", fontSize: "0.74rem", color: "#58A6FF" }}
+                        onClick={() => {
+                          void (async () => {
+                            try {
+                              const res = await verifyMediaHash(userId, m.id);
+                              if (res.match) {
+                                notify(
+                                  `Integrity Verified (SHA-256: ${res.current_hash.slice(0, 12)}…)`,
+                                  "ok"
+                                );
+                              } else {
+                                notify(
+                                  `TAMPER ALERT! Hash mismatch: expected ${res.original_hash.slice(0, 12)}…, got ${res.current_hash.slice(0, 12)}…`,
+                                  "err"
+                                );
+                              }
+                            } catch (err) {
+                              notify((err as Error).message, "err");
+                            }
+                          })();
+                        }}
+                        title="Verify SHA-256 Evidence Chain of Custody"
+                      >
+                        Verify Integrity
                       </button>
                       <button
                         className="btn btn-secondary"

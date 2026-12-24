@@ -30,6 +30,12 @@ pub enum AppError {
     #[error("Video processing error: {0}")]
     Video(String),
 
+    #[error("Unauthorized: {0}")]
+    Unauthorized(String),
+
+    #[error("Too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("Internal error: {0}")]
     Internal(#[from] anyhow::Error),
 }
@@ -44,6 +50,8 @@ impl IntoResponse for AppError {
             AppError::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "STORAGE_ERROR"),
             AppError::Ml(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ML_ERROR"),
             AppError::Video(_) => (StatusCode::UNPROCESSABLE_ENTITY, "VIDEO_ERROR"),
+            AppError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
+            AppError::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             AppError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
         };
 

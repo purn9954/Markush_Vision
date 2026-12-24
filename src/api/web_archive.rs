@@ -942,16 +942,55 @@ pub async fn import_wikipedia_into_person(
     let social_links_json = serde_json::to_string(&merged_links)
         .map_err(|e| AppError::Internal(e.into()))?;
 
+    let existing_name_empty = existing
+        .name
+        .as_deref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    let safe_name = if existing_name_empty {
+        Some(article.title.as_str())
+    } else {
+        existing.name.as_deref()
+    };
+    let merged_bio_owned = match existing.bio.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(prev) => {
+            if prev.contains("=== STRUCTURED PROFILE FACTS ===") || prev.contains("[INDIA_MASTER]") || prev.contains("[CJP_99]") {
+                prev.to_string()
+            } else {
+                format!("{prev}\n\n{structured_bio}")
+            }
+        }
+        None => structured_bio.clone(),
+    };
+    let safe_about = existing
+        .about
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some(article.extract.as_str()));
+    let safe_location = existing
+        .location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(location.as_deref());
+    let safe_occupation = existing
+        .occupation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(occupation.as_deref());
+
     state
         .pg
         .update_person_details(
             person_id,
             user_id,
-            Some(&article.title),
-            Some(&structured_bio),
-            Some(&article.extract),
-            location.as_deref(),
-            occupation.as_deref(),
+            safe_name,
+            Some(&merged_bio_owned),
+            safe_about,
+            safe_location,
+            safe_occupation,
             Some(&tags),
             Some(&social_links_json),
         )
@@ -1076,6 +1115,7 @@ pub async fn import_wikipedia_into_person(
                     None,
                     None,
                     face.quality_score,
+                    state.ml.model_version(),
                 )
                 .await?;
 
@@ -1830,6 +1870,7 @@ pub async fn apply_web_search_to_person(
                         None,
                         None,
                         face.quality_score,
+                        state.ml.model_version(),
                     )
                     .await?;
                 faces_added += 1;

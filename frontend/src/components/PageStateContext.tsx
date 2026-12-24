@@ -27,15 +27,16 @@ export interface MatchPageSavedState {
   sortMode: "order" | "similarity" | "timestamp";
 }
 
+export interface CompareSidePhoto {
+  file: File;
+  preview: string;
+}
+
 export interface ComparePageSavedState {
-  modeA: "file" | "person";
-  modeB: "file" | "person";
-  fileA: File | null;
-  fileB: File | null;
-  previewA: string | null;
-  previewB: string | null;
-  personA: PersonRecord | null;
-  personB: PersonRecord | null;
+  filesA: CompareSidePhoto[];
+  filesB: CompareSidePhoto[];
+  personsA: PersonRecord[];
+  personsB: PersonRecord[];
   result: FaceCompareResponse | null;
   selectedA: number;
   selectedB: number;
@@ -77,14 +78,10 @@ export function PageStateProvider({ children }: { children: ReactNode }) {
   });
 
   const [compareState, setCompareState] = useState<ComparePageSavedState>({
-    modeA: "file",
-    modeB: "file",
-    fileA: null,
-    fileB: null,
-    previewA: null,
-    previewB: null,
-    personA: null,
-    personB: null,
+    filesA: [],
+    filesB: [],
+    personsA: [],
+    personsB: [],
     result: null,
     selectedA: 0,
     selectedB: 0,

@@ -51,7 +51,7 @@ export function CreatePersonPage({ userId }: { userId: string }) {
   }
 
   return (
-    <div>
+    <div className="archive-scope">
       <div style={{ marginBottom: 14 }}>
         <Link to="/persons" style={{ color: "var(--accent)", fontSize: "0.9rem" }}>
           ← Back to Person Profiles

@@ -11,7 +11,7 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
   }, [userId]);
 
   return (
-    <div>
+    <div className="archive-scope">
       <div className="card panel-accent">
         <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 16, alignItems: "center" }}>
           <div>
@@ -125,13 +125,13 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
             using CatmullRom resampling, with a 2×2 overlapping tile fallback for large group photos.
           </li>
           <li>
-            <strong style={{ color: "var(--text)" }}>Umeyama 112×112 Alignment &amp; Quality Scoring:</strong>{" "}
-            Each face is warped via a 2D similarity transform to canonical ArcFace coordinates,
-            scored for sharpness (Laplacian variance) and frontal symmetry, and mildly sharpened if blurry.
+            <strong style={{ color: "var(--ink)" }}>Umeyama 112×112 Alignment &amp; Quality Scoring:</strong>{" "}
+            Each face is warped via a 2D similarity transform to canonical 112×112 coordinates,
+            scored for sharpness (Laplacian variance) and frontal symmetry, and optionally restored via GFPGAN if blurry.
           </li>
           <li>
-            <strong style={{ color: "var(--text)" }}>ArcFace 512-D Embedding (Flip-TTA):</strong>{" "}
-            <code>glintr100.onnx</code> (ResNet-100) computes embeddings on both the original and
+            <strong style={{ color: "var(--ink)" }}>AdaFace / ArcFace 512-D Embedding (Flip-TTA):</strong>{" "}
+            <code>adaface.onnx</code> (or <code>glintr100.onnx</code>) computes embeddings on both the original and
             horizontally flipped face, averaging and L2-normalizing them for stronger age &amp; blur resilience.
           </li>
           <li>
@@ -148,7 +148,7 @@ export function AboutPage({ userId = "user_1" }: { userId?: string }) {
           <h3 style={{ marginTop: 0 }}>Backend Design (Rust)</h3>
           <ul style={{ margin: 0, paddingLeft: 18, color: "var(--muted)", lineHeight: 1.75, fontSize: "0.88rem" }}>
             <li><strong>API Server:</strong> Rust + <code>Axum</code> + <code>Tokio</code> async runtime</li>
-            <li><strong>ML Inference:</strong> <code>ort</code> (ONNX Runtime CPU) running SCRFD &amp; ArcFace</li>
+            <li><strong>ML Inference:</strong> <code>ort</code> (ONNX Runtime CPU) running SCRFD, AdaFace/ArcFace, optional GFPGAN &amp; YOLOv8-N</li>
             <li><strong>Video Engine:</strong> <code>FFmpeg</code> streaming frame extraction + sharpest-frame track selection</li>
             <li><strong>Relational DB:</strong> <code>PostgreSQL 16</code> + <code>PgBouncer</code> transaction pooling</li>
             <li><strong>Vector DB:</strong> <code>Qdrant</code> HNSW + Int8 Scalar Quantization (512-D vectors)</li>

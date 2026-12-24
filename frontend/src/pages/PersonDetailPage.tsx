@@ -13,11 +13,15 @@ import {
   deleteFace,
   deletePerson,
   deletePersonFile,
+  getCustomFieldSchema,
   getPersonCoAppearances,
+  verifyMediaHash,
   getPersonDetail,
   importWikipediaProfile,
   linkPersonById,
+  listPinnedPersons,
   parseSocialLinks,
+  setPersonPinned,
   setPersonWatchlist,
   setPrimaryAvatar,
   storageUrl,
@@ -32,6 +36,7 @@ import { MediaViewerModal, formatVideoTimestamp } from "../components/MediaViewe
 import { RelationshipGraph } from "../components/RelationshipGraph";
 import { useUi } from "../components/ToastContext";
 import { downloadPersonDossierPdf } from "../utils/pdfDossier";
+import { MAX_PINNED_PROFILES } from "../utils/pinnedProfiles";
 
 const SOCIAL_PLATFORMS = [
   "Wikipedia",
@@ -104,6 +109,16 @@ export function PersonDetailPage({ userId }: { userId: string }) {
   const [coPairs, setCoPairs] = useState<CoAppearancePair[] | null>(null);
   const [scanningCo, setScanningCo] = useState(false);
 
+  // Pin to Dashboard State (max 6, synced in PostgreSQL across desktop & phone)
+  const [pinnedIds, setPinnedIds] = useState<string[]>([]);
+  const [visibleFaceCount, setVisibleFaceCount] = useState(24);
+  useEffect(() => {
+    setVisibleFaceCount(24);
+    listPinnedPersons(userId)
+      .then((res) => setPinnedIds(res.persons.map((p) => p.id)))
+      .catch(() => {});
+  }, [userId, id]);
+
   const [confirmAction, setConfirmAction] = useState<
     | { kind: "person" }
     | { kind: "face"; faceId: string }
@@ -119,6 +134,8 @@ export function PersonDetailPage({ userId }: { userId: string }) {
   const [tagsText, setTagsText] = useState("");
   const [about, setAbout] = useState("");
   const [bio, setBio] = useState("");
+  const [customFieldSchema, setCustomFieldSchema] = useState<string[]>([]);
+  const [customFields, setCustomFields] = useState<Record<string, string>>({});
 
   const [socialLinks, setSocialLinks] = useState<SocialLink[]>([]);
   const [socialPlatform, setSocialPlatform] = useState("Wikipedia");
@@ -155,6 +172,17 @@ export function PersonDetailPage({ userId }: { userId: string }) {
       setBio(res.person.bio ?? "");
       const parsedLinks = parseSocialLinks(res.person.social_links);
       setSocialLinks(parsedLinks);
+      const cfRaw = res.person.custom_fields && typeof res.person.custom_fields === "object"
+        ? res.person.custom_fields
+        : {};
+      const cfNormalized: Record<string, string> = {};
+      for (const [k, v] of Object.entries(cfRaw)) {
+        cfNormalized[k] = v == null ? "" : String(v);
+      }
+      setCustomFields(cfNormalized);
+      void getCustomFieldSchema(userId)
+        .then((schema) => setCustomFieldSchema(schema))
+        .catch(() => {});
     } catch (e) {
       if (activeProfileRef.current === requestedId) {
         setError((e as Error).message);
@@ -270,6 +298,7 @@ export function PersonDetailPage({ userId }: { userId: string }) {
         about: about.trim(),
         bio: bio.trim(),
         tags,
+        custom_fields: customFields,
       });
       await loadDetail();
       setEditOpen(false);
@@ -527,25 +556,29 @@ export function PersonDetailPage({ userId }: { userId: string }) {
 
   if (loading) {
     return (
-      <div className="card">
-        <div className="skeleton" style={{ height: 220 }} />
+      <div className="archive-scope">
+        <div className="card">
+          <div className="skeleton" style={{ height: 220 }} />
+        </div>
       </div>
     );
   }
 
   if (!person) {
     return (
-      <div className="card">
-        <div className="error-banner">{error || "Person not found"}</div>
-        <Link to="/persons" style={{ color: "var(--accent)" }}>
-          ← Back to Person Profiles
-        </Link>
+      <div className="archive-scope">
+        <div className="card">
+          <div className="error-banner">{error || "Person not found"}</div>
+          <Link to="/persons" style={{ color: "var(--link)" }}>
+            ← Back to Person Profiles
+          </Link>
+        </div>
       </div>
     );
   }
 
   return (
-    <div>
+    <div className="archive-scope">
       <ConfirmDialog
         open={confirmAction !== null}
         title={
@@ -677,6 +710,43 @@ export function PersonDetailPage({ userId }: { userId: string }) {
                     onChange={(e) => setBio(e.target.value)}
                   />
                 </div>
+                {(() => {
+                  const allKeys = Array.from(
+                    new Set([...customFieldSchema, ...Object.keys(customFields)])
+                  );
+                  if (allKeys.length === 0) return null;
+                  return (
+                    <div
+                      style={{
+                        border: "1px solid var(--border)",
+                        borderRadius: 6,
+                        padding: 12,
+                        background: "var(--bg-elevated)",
+                        display: "grid",
+                        gap: 8,
+                      }}
+                    >
+                      <div className="mono" style={{ fontSize: "0.72rem", color: "var(--accent)" }}>
+                        EDIT CUSTOM FIELDS (ADMIN SCHEMA)
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 }}>
+                        {allKeys.map((key) => (
+                          <div key={key}>
+                            <label className="field-label">{key}</label>
+                            <input
+                              className="input"
+                              value={customFields[key] ?? ""}
+                              onChange={(e) =>
+                                setCustomFields((prev) => ({ ...prev, [key]: e.target.value }))
+                              }
+                              placeholder={`Enter ${key}...`}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div style={{ display: "flex", gap: 10 }}>
                   <button type="submit" className="btn" disabled={saving}>
                     {saving ? "Saving..." : "Save Profile Details"}
@@ -802,7 +872,7 @@ export function PersonDetailPage({ userId }: { userId: string }) {
               <form onSubmit={(e) => void handleUploadFacePhotos(e)} style={{ display: "grid", gap: 12 }}>
                 <div style={{ fontSize: "0.84rem", color: "var(--muted)" }}>
                   Select one or more photos of <strong>{person.name ?? "this person"}</strong>. The system
-                  will scan each photo with SCRFD + ArcFace and save detected faces directly into{" "}
+                  will scan each photo with SCRFD + AdaFace and save detected faces directly into{" "}
                   <strong>Photos &amp; Face Appearances</strong>.
                 </div>
                 <input
@@ -881,6 +951,36 @@ export function PersonDetailPage({ userId }: { userId: string }) {
             }}
           >
             Web Search (Wiki / Google)
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            style={
+              pinnedIds.includes(person.id)
+                ? { borderColor: "#00C8FF", color: "#00C8FF", background: "rgba(0, 200, 255, 0.12)" }
+                : undefined
+            }
+            onClick={() => {
+              void (async () => {
+                const currentlyPinned = pinnedIds.includes(person.id);
+                try {
+                  const res = await setPersonPinned(userId, person.id, !currentlyPinned);
+                  setPinnedIds(res.pinned_ids);
+                  notify(
+                    res.pinned
+                      ? `Pinned to Dashboard (${res.count}/${res.max})`
+                      : `Unpinned from Dashboard (${res.count}/${res.max})`,
+                    res.pinned ? "ok" : "info"
+                  );
+                } catch (err) {
+                  notify((err as Error).message, "err");
+                }
+              })();
+            }}
+          >
+            {pinnedIds.includes(person.id)
+              ? `Pinned (${pinnedIds.length}/${MAX_PINNED_PROFILES})`
+              : `Pin to Dashboard (${pinnedIds.length}/${MAX_PINNED_PROFILES})`}
           </button>
           <button
             type="button"
@@ -988,6 +1088,29 @@ export function PersonDetailPage({ userId }: { userId: string }) {
               <div>ID: {person.id}</div>
               <div>UPDATED: {new Date(person.updated_at).toLocaleString()}</div>
             </div>
+          </div>
+
+          <div className="mono" style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8, fontSize: "0.7rem" }}>
+            {[
+              { label: "Face", ok: faces.length > 0 },
+              { label: "Name", ok: Boolean(person.name?.trim()) },
+              { label: "Location", ok: Boolean(person.location?.trim()) },
+              { label: "Occupation", ok: Boolean(person.occupation?.trim()) },
+              { label: "Bio", ok: Boolean(person.bio?.trim()) },
+            ].map((item) => (
+              <span
+                key={item.label}
+                style={{
+                  padding: "2px 7px",
+                  borderRadius: 4,
+                  border: `1px solid ${item.ok ? "rgba(52, 211, 153, 0.35)" : "var(--border)"}`,
+                  color: item.ok ? "#34D399" : "var(--muted)",
+                  background: item.ok ? "rgba(52, 211, 153, 0.08)" : "transparent",
+                }}
+              >
+                {item.label} {item.ok ? "✓" : "✗"}
+              </span>
+            ))}
           </div>
 
           {person.is_watchlist && (
@@ -1381,6 +1504,7 @@ export function PersonDetailPage({ userId }: { userId: string }) {
             No photos or face appearances recorded yet.
           </div>
         ) : (
+          <>
           <div
             style={{
               display: "grid",
@@ -1388,7 +1512,7 @@ export function PersonDetailPage({ userId }: { userId: string }) {
               gap: 12,
             }}
           >
-            {sortedFaces.map((f, idx) => {
+            {sortedFaces.slice(0, visibleFaceCount).map((f, idx) => {
               const q = f.quality_score ?? 0;
               const isSharp = q >= 0.45;
               const isPrimary = person.primary_face_path === f.crop_path;
@@ -1431,8 +1555,46 @@ export function PersonDetailPage({ userId }: { userId: string }) {
                         background: "rgba(8, 11, 15, 0.88)",
                       }}
                     >
-                      {isSharp ? "SHARP" : "BLUR"}
+                      {isSharp ? "SHARP" : "BLUR"} {(q * 100).toFixed(0)}%
                     </span>
+                    {(f as { model_version?: string }).model_version && (
+                      <span
+                        className={`badge ${(f as { model_version?: string }).model_version === "adaface" ? "completed" : "failed"}`}
+                        style={{
+                          position: "absolute",
+                          top: 6,
+                          right: 6,
+                          padding: "2px 6px",
+                          fontSize: "0.58rem",
+                          background: "rgba(8, 11, 15, 0.88)",
+                          cursor: (f as { model_version?: string }).model_version !== "adaface" ? "pointer" : "default",
+                        }}
+                        title={
+                          (f as { model_version?: string }).model_version !== "adaface"
+                            ? `Embedded with ${(f as { model_version?: string }).model_version} — click to re-embed`
+                            : `Embedded with ${(f as { model_version?: string }).model_version}`
+                        }
+                        onClick={async (e) => {
+                          e.stopPropagation();
+                          if ((f as { model_version?: string }).model_version === "adaface") return;
+                          try {
+                            const res = await fetch(`/api/v1/faces/${f.id}/reembed`, {
+                              method: "POST",
+                              headers: { "X-User-Id": userId || "user_1" },
+                              credentials: "include",
+                            });
+                            if (!res.ok) throw new Error("Re-embed failed");
+                            notify("Face re-embedded with active model.", "ok");
+                            await loadDetail();
+                          } catch (err) {
+                            notify((err as Error).message, "err");
+                          }
+                        }}
+                      >
+                        {(f as { model_version?: string }).model_version}
+                        {(f as { model_version?: string }).model_version !== "adaface" ? " ↻" : ""}
+                      </span>
+                    )}
                     {f.frame_timestamp_ms !== null && (
                       <span
                         className="badge processing"
@@ -1469,6 +1631,41 @@ export function PersonDetailPage({ userId }: { userId: string }) {
                       </button>
                       <button
                         type="button"
+                        onClick={() => {
+                          void (async () => {
+                            try {
+                              const res = await verifyMediaHash(userId, f.media_id);
+                              if (res.match) {
+                                notify(
+                                  `Integrity Verified (SHA-256: ${res.current_hash.slice(0, 12)}…)`,
+                                  "ok"
+                                );
+                              } else {
+                                notify(
+                                  `TAMPER ALERT! Hash mismatch: expected ${res.original_hash.slice(0, 12)}…, got ${res.current_hash.slice(0, 12)}…`,
+                                  "err"
+                                );
+                              }
+                            } catch (err) {
+                              notify((err as Error).message, "err");
+                            }
+                          })();
+                        }}
+                        style={{
+                          background: "transparent",
+                          border: "none",
+                          padding: 0,
+                          color: "#3FB950",
+                          cursor: "pointer",
+                          fontFamily: "var(--font-mono)",
+                          fontSize: "0.68rem",
+                        }}
+                        title="Verify SHA-256 Integrity of source media"
+                      >
+                        Verify Integrity
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setConfirmAction({ kind: "face", faceId: f.id })}
                         style={{
                           background: "transparent",
@@ -1502,6 +1699,18 @@ export function PersonDetailPage({ userId }: { userId: string }) {
               );
             })}
           </div>
+          {sortedFaces.length > visibleFaceCount && (
+            <div style={{ textAlign: "center", marginTop: 14 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setVisibleFaceCount((c) => c + 24)}
+              >
+                Load More Appearances (+24 · {sortedFaces.length - visibleFaceCount} remaining)
+              </button>
+            </div>
+          )}
+          </>
         )}
       </div>
 
@@ -1629,11 +1838,17 @@ export function PersonDetailPage({ userId }: { userId: string }) {
           </div>
         )}
 
+        <RelationshipGraph
+          centerName={person.name ?? "Subject"}
+          personId={person.id}
+          userId={userId}
+          links={links}
+        />
+
         {links.length === 0 ? (
           <div style={{ color: "var(--muted)", fontSize: "0.86rem" }}>No linked profiles yet.</div>
         ) : (
           <>
-            <RelationshipGraph centerName={person.name ?? "Subject"} links={links} />
             <div className="grid">
               {links.map((l) => (
                 <div key={l.linked_person_id} className="person-card">

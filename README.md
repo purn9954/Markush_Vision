@@ -139,17 +139,17 @@ face/
 ## Team Member
 
 ### **Purn Vadodariya** *(He/Him)*
-**Systems Architect & Backend Design Engineer**
+**Project Owner & Systems Architect**
 
 - **Email:** [purn872008@gmail.com](mailto:purn872008@gmail.com)
 - **LinkedIn:** [www.linkedin.com/in/purn-vadodariya](https://www.linkedin.com/in/purn-vadodariya)
 
-**Key Contributions & Work:**
-- **Systems Architecture & Rust Backend:** Designed and built the `Axum` + `Tokio` API server, `FOR UPDATE SKIP LOCKED` background job pool, session/multi-frame face authentication (`src/api/auth.rs`), and Nginx HTTPS LAN deployment.
-- **Deep Learning & Computer Vision Pipeline:** Architected the ONNX Runtime (`ort`) pipeline combining parallel `SCRFD-10GF` (`det_10g.onnx`) + `YOLOv8-N` (`yolov8n.onnx`), 5-point Umeyama alignment, Laplacian blur quality gates, `GFPGAN` (`gfpgan.onnx`) restoration with identity-drift checks, and `AdaFace` (`adaface.onnx`, Flip-TTA) embeddings.
-- **Vector Search & Database Engineering:** Engineered PostgreSQL (`001..017` migrations) + PgBouncer + Qdrant HNSW (Int8 quantization, quality-weighted person centroids, `model_version` tracking, and 4× parallel Qdrant rescan).
-- **Video & Live RTSP Surveillance:** Built in-memory FFmpeg `image2pipe` MJPEG streaming, IoU/cosine sharpest-frame track selection (`src/video/`), and 2 FPS RTSP CCTV monitoring with `/api/v1/ws` WebSocket alerts (`src/cctv/`).
-- **OSINT, Datasets & Evaluation:** Built the 19-tool `python_osint/` suite (`permutator.py`, multi-engine search, EXIF/reverse-image, SSRF-safe URL validation), refined/imported curated investigation datasets, and ran `11,500`-pair FMR/FNMR benchmarking (`scripts/evaluate_fmr_fnmr.py`).
+**Role & Contributions (Planning, Architecture & Engineering Direction):**
+- **System Planning & Architecture:** Planned and directed the overall `Markush_Vision` architecture across the `Axum` + `Tokio` API, `FOR UPDATE SKIP LOCKED` job queue, multi-frame face security flow, and Nginx HTTPS LAN deployment.
+- **Deep Learning Pipeline Design:** Directed the ONNX Runtime (`ort`) pipeline upgrade combining parallel `SCRFD-10GF` (`det_10g.onnx`) + `YOLOv8-N` (`yolov8n.onnx`), 5-point Umeyama alignment, Laplacian blur quality gates, `GFPGAN` (`gfpgan.onnx`) restoration with identity-drift checks, and `AdaFace` (`adaface.onnx`, Flip-TTA) embeddings.
+- **Vector Search & Migration Strategy:** Planned the PostgreSQL + PgBouncer + Qdrant HNSW architecture (Int8 quantization, quality-weighted person centroids, `model_version` tracking, and 4× parallel Qdrant rescan).
+- **Video & Live RTSP Surveillance Design:** Defined the FFmpeg streaming MJPEG tracking flow, IoU/cosine sharpest-frame selection, and 2 FPS RTSP CCTV watchlist alerting workflow.
+- **OSINT, Datasets & FMR/FNMR Benchmarking:** Directed the 19-tool `python_osint/` integration, curated and refined the investigation datasets, and ran `11,500`-pair ArcFace vs AdaFace FMR/FNMR evaluations (`scripts/evaluate_fmr_fnmr.py`).
 
 ---
 
@@ -157,7 +157,8 @@ face/
 
 - **Software Name:** `Markush_Vision`
 - **Version:** `0.1.0`
-- **Developer:** Purn Vadodariya ([purn872008@gmail.com](mailto:purn872008@gmail.com))
+- **Project Owner & Architect:** Purn Vadodariya ([purn872008@gmail.com](mailto:purn872008@gmail.com))
+- **Implementation:** AI-assisted & collaborative engineering under the project owner's architecture and direction
 - **Repository:** [https://github.com/purn9954/Markush_Vision](https://github.com/purn9954/Markush_Vision)
 - **License:** Proprietary — All Rights Reserved. See [`LICENSE`](LICENSE) for full terms.
 

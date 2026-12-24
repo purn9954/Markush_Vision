@@ -20,8 +20,15 @@
 - **Multi-Image Face Match & Media Gallery:**
   - Match multiple photos simultaneously with interactive bounding boxes and circular similarity gauges.
   - Browse, filter, view (with zoom/pan lightbox & `←`/`→` arrow keys), re-process, or bulk delete media in `/media`.
-- **Live Settings & Full Reset:**
-  - Tune detection, NMS, matching, and video FPS thresholds live in `/settings`, or wipe the full database to start fresh.
+  - **Live RTSP Surveillance & WebSocket Alerts:** 2 FPS FFmpeg RTSP stream decoding with watchlist-filtered matching and real-time `/api/v1/ws` alerts.
+- **OSINT Web Intelligence Suite (`python_osint/`):**
+  - 19 OSINT tools, username/name `permutator.py` (case, spacing, separator combinations), multi-engine consensus, EXIF extraction, reverse-image verification, and SSRF-safe URL validation.
+- **Investigation Case Workspaces & Datasets:**
+  - Group unmatched faces into Unknown Subject Clusters, manage case notes/documents/diagrams, export Case PDFs, and bulk-ingest curated CSV datasets (`scripts/refine_cjp_dataset.py`, `scripts/import_cjp_dataset.py`) with AdaFace deduplication.
+- **Admin Security & Multi-Frame Face Login:**
+  - Session-cookie password auth + multi-frame (`>= 2`) live face verification with inter-frame motion liveness check (`>= 0.60` AdaFace threshold).
+- **Live Settings, Rescan & Full Reset:**
+  - Tune detection, NMS, matching, and video FPS thresholds live in `/settings`, run 4× parallel Qdrant rescans (`only_stale=true`), recompute person centroids, or wipe the database cleanly.
 
 ---
 
@@ -29,25 +36,26 @@
 
 - **Backend (`src/`):** Rust (`Axum`, `Tokio`, `sqlx`)
 - **Neural Networks (`src/ml/`):**
-  - **Detection:** SCRFD-10GF (`det_10g.onnx`) + EXIF auto-orientation + `CatmullRom` resampling + 2×2 tiled fallback for large group photos.
-  - **Alignment & Quality:** 5-point Umeyama `112×112` similarity transform, Laplacian blur variance, frontal symmetry scoring, and mild unsharp-masking for blurry faces.
-  - **Embeddings:** ArcFace ResNet-100 (`glintr100.onnx` from `antelopev2`, or `w600k_r50.onnx`) with Horizontal-Flip Test-Time Augmentation (TTA).
-- **Video Pipeline (`src/video/`):** FFmpeg streaming frame extraction + sharpest-frame track selection.
+  - **Face Detection:** SCRFD-10GF (`det_10g.onnx`) + EXIF auto-orientation + `CatmullRom` resampling + 2×2 tiled fallback for large group photos.
+  - **Person Detection (Parallel):** YOLOv8-N (`yolov8n.onnx`, `[1, 3, 640, 640]` → `[1, 84, 8400]`) runs in parallel with SCRFD and associates faces to whole-body `person_bbox` via center containment.
+  - **Alignment & Blur-Gated Restoration:** 5-point Umeyama `112×112` similarity transform, Laplacian blur scoring (`<45.0`), and blur-gated GFPGAN v1.4 (`gfpgan.onnx`, `512×512`) restoration with an AdaFace identity-drift check (`>= 0.45`).
+  - **Embeddings:** AdaFace (`adaface.onnx`, BGR, 512-D) with Horizontal-Flip Test-Time Augmentation (TTA) and calibrated `FACE_MATCH_THRESHOLD=0.36`.
+- **Video Pipeline (`src/video/`):** FFmpeg streaming `image2pipe` MJPEG + IoU/cosine track grouping + top-3 sharpest `track_mean_embedding()`.
 - **Databases (`src/db/`):**
-  - **PostgreSQL 16 + PgBouncer:** Relational metadata & `FOR UPDATE SKIP LOCKED` async job queue (`MAX_CLIENT_CONN=1000`).
-  - **Qdrant:** HNSW index (`m=16`, `ef_construct=128`) with **Int8 Scalar Quantization** for 512-D embeddings.
-- **Frontend (`frontend/`):** React 18, TypeScript, Vite, React Router, Nginx (HTTP + HTTPS).
+  - **PostgreSQL 16 + PgBouncer:** Relational metadata, `faces.model_version` tracking, and `FOR UPDATE SKIP LOCKED` async job queue (`MAX_CLIENT_CONN=1000`).
+  - **Qdrant:** HNSW index (`m=16`, `ef_construct=128`) with **Int8 Scalar Quantization** for 512-D face vectors and quality-weighted person centroids.
+- **Frontend (`frontend/`):** React 18, TypeScript, Vite, React Router, unified Dark-Mode UI, Nginx (HTTP + HTTPS).
 
-### Current Scope & Limitations
+### Current Scope & Notes
 - Configured for **CPU inference** via ONNX Runtime (`ort`) with no GPU/CUDA required.
-- Multi-user separation uses the `X-User-Id` request header rather than full password/JWT authentication (intended for local, LAN, or behind-proxy deployments).
+- Multi-tenant workspace separation uses `X-User-Id` behind Admin session authentication (password + optional multi-frame face liveness).
 
 ---
 
 ## Option 1: Run With Docker (Recommended — One Command)
 
 ### 1. Place ONNX Models in `./models/`
-Download `det_10g.onnx` (from InsightFace `buffalo_l`) and `glintr100.onnx` (from InsightFace `antelopev2`) into `/home/purn/face/models/`.
+Place `det_10g.onnx`, `adaface.onnx`, and optional `gfpgan.onnx` / `yolov8n.onnx` into `/home/purn/face/models/` (see `models/README.md`).
 
 ### 2. Start the Entire Stack
 ```bash
@@ -75,7 +83,7 @@ sudo docker compose logs -f backend
 ```bash
 cd /home/purn/face
 cp .env.example .env
-# Ensure DATABASE_URL, QDRANT_URL, and EMBEDDER_MODEL_PATH=./models/glintr100.onnx match your setup
+# Ensure DATABASE_URL, QDRANT_URL, and EMBEDDER_MODEL_PATH=./models/adaface.onnx match your setup
 ```
 
 ### 2. Start Databases Only (if using Docker just for DBs)
@@ -105,19 +113,25 @@ npm run dev
 
 ```
 face/
-├── Dockerfile                 # Multi-stage CPU Rust backend + FFmpeg
-├── docker-compose.yml         # Postgres, PgBouncer, Qdrant, Redis, Backend, Frontend
-├── migrations/                # SQL schemas (auto-applied & auto-migrated)
-├── models/                    # det_10g.onnx & glintr100.onnx / w600k_r50.onnx
+├── Dockerfile                        # Multi-stage CPU Rust backend + FFmpeg
+├── docker-compose.yml                # Postgres, PgBouncer, Qdrant, Redis, Backend, Frontend
+├── CHANGELOG_UPGRADES.md             # Summary of AdaFace, GFPGAN, YOLOv8-N, OSINT & UI upgrades
+├── SYSTEM_PIPELINES_AND_STRUCTURE.txt# Full file inventory and 12 verified process pipelines
+├── migrations/                       # SQL schemas (001..017, auto-applied)
+├── models/                           # det_10g.onnx, adaface.onnx, gfpgan.onnx, yolov8n.onnx
+├── python_osint/                     # OSINT connectors, permutator, EXIF, reverse-image, tests
+├── scripts/                          # FMR/FNMR evaluator, CJP dataset refiner & importer
 ├── src/
-│   ├── api/                   # Axum REST endpoints (media, persons, search, admin/settings)
-│   ├── config/                # Typed environment configuration
-│   ├── db/                    # PostgreSQL & Qdrant repositories
-│   ├── ml/                    # SCRFD detector, Umeyama aligner, ArcFace TTA, EXIF, quality
-│   ├── storage/               # Media, face crop, staging, and video frame storage
-│   ├── video/                 # FFmpeg streaming frame extraction & best-frame tracking
-│   └── worker/                # Concurrent Tokio background job pool
-└── frontend/                  # React + Vite + TypeScript multi-page UI + Nginx HTTPS
+│   ├── api/                          # Axum REST & WS endpoints (auth, media, persons, search, cctv, osint, admin)
+│   ├── cctv/                         # RTSP FFmpeg stream manager & watchlist alerts
+│   ├── config/                       # Typed environment configuration
+│   ├── db/                           # PostgreSQL & Qdrant repositories
+│   ├── ml/                           # SCRFD, YOLOv8-N, Umeyama aligner, GFPGAN, AdaFace TTA, EXIF, quality
+│   ├── osint/                        # SSRF-safe URL validation & Python OSINT runner
+│   ├── storage/                      # Media, face crop, staging, and video frame storage
+│   ├── video/                        # FFmpeg streaming MJPEG & IoU/cosine best-frame tracking
+│   └── worker/                       # Concurrent Tokio background job pool
+└── frontend/                         # React + Vite + TypeScript Dark-Mode UI + Nginx HTTPS
 ```
 
 ---

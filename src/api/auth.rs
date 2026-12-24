@@ -524,30 +524,35 @@ pub async fn login_face(
         cy: f32,
         box_w: f32,
         similarity: f32,
+        liveness_score: Option<f32>,
     }
 
     let mut checks: Vec<FrameCheck> = Vec::with_capacity(frame_bytes_list.len());
     for raw in frame_bytes_list.into_iter().take(4) {
         let ml = Arc::clone(&state.ml);
-        let (w, faces) = tokio::task::spawn_blocking(move || -> AppResult<(u32, Vec<ExtractedFace>)> {
-            let img = load_oriented_image(&raw)?;
-            let w = img.width().max(1);
-            let found = ml.process_image(&img)?;
-            Ok((w, found))
-        })
+        let (w, best, liveness_score) = tokio::task::spawn_blocking(
+            move || -> AppResult<(u32, ExtractedFace, Option<f32>)> {
+                let img = load_oriented_image(&raw)?;
+                let w = img.width().max(1);
+                let found = ml.process_image(&img)?;
+                let best = found
+                    .into_iter()
+                    .max_by(|a, b| {
+                        a.confidence
+                            .partial_cmp(&b.confidence)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .ok_or_else(|| {
+                        AppError::Unauthorized(
+                            "Face not clearly visible in all liveness frames.".to_string(),
+                        )
+                    })?;
+                let liveness_score = ml.check_liveness(&img, &best.bbox);
+                Ok((w, best, liveness_score))
+            },
+        )
         .await
         .map_err(|e| AppError::Ml(format!("Task join error: {e}")))??;
-
-        let best = faces
-            .into_iter()
-            .max_by(|a, b| {
-                a.confidence
-                    .partial_cmp(&b.confidence)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .ok_or_else(|| {
-                AppError::Unauthorized("Face not clearly visible in all liveness frames.".to_string())
-            })?;
 
         let sim = ref_embeddings
             .iter()
@@ -562,6 +567,7 @@ pub async fn login_face(
             cy,
             box_w,
             similarity: sim,
+            liveness_score,
         });
     }
 
@@ -604,6 +610,22 @@ pub async fn login_face(
         return Err(AppError::Unauthorized(
             "Liveness check failed: no natural head movement detected across frames (static image blocked).".to_string(),
         ));
+    }
+
+    if state.ml.has_liveness() {
+        let scores: Vec<f32> = checks.iter().filter_map(|c| c.liveness_score).collect();
+        let avg_liveness = if scores.is_empty() {
+            0.0
+        } else {
+            scores.iter().sum::<f32>() / scores.len() as f32
+        };
+        if avg_liveness < 0.50 {
+            record_auth_failure(&state.pg, &rkey).await;
+            return Err(AppError::Unauthorized(format!(
+                "Passive anti-spoofing check failed (live score {:.1}%, required >= 50%).",
+                avg_liveness * 100.0
+            )));
+        }
     }
 
     clear_auth_failures(&state.pg, &rkey).await;

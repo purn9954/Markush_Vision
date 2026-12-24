@@ -3,6 +3,7 @@ pub mod body_reid;
 pub mod detector;
 pub mod embedder;
 pub mod exif;
+pub mod liveness;
 pub mod person_detector;
 pub mod quality;
 pub mod restorer;
@@ -17,6 +18,7 @@ use aligner::{align_face_112, crop_face_jpeg};
 use body_reid::BodyReidEmbedder;
 use detector::{DetectConfig, ScrfdDetector};
 use embedder::{cosine_similarity, ArcFaceEmbedder};
+use liveness::LivenessDetector;
 use person_detector::{associate_face_to_person, PersonBox, YoloPersonDetector};
 use quality::compute_face_quality;
 use restorer::GfpganRestorer;
@@ -31,6 +33,7 @@ pub struct ExtractedFace {
     pub crop_jpeg: Vec<u8>,
     pub quality_score: f32,
     pub blur_score: f32,
+    pub liveness_score: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,6 +54,7 @@ pub struct FacePipeline {
     restorer: Option<Arc<GfpganRestorer>>,
     person_detector: Option<Arc<YoloPersonDetector>>,
     body_reid: Option<Arc<BodyReidEmbedder>>,
+    liveness: Option<Arc<LivenessDetector>>,
     model_version: String,
 }
 
@@ -85,9 +89,13 @@ impl FacePipeline {
         let body_reid_path = std::env::var("BODY_REID_MODEL_PATH")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| models_dir.join("osnet_x0_25_msmt17.onnx"));
+        let liveness_path = std::env::var("LIVENESS_MODEL_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| models_dir.join("minifasnetv2.onnx"));
         let restorer = GfpganRestorer::try_load(&env, &gfpgan_path).map(Arc::new);
         let person_detector = YoloPersonDetector::try_load(&env, &yolo_path).map(Arc::new);
         let body_reid = BodyReidEmbedder::try_load(&env, &body_reid_path).map(Arc::new);
+        let liveness = LivenessDetector::try_load(&env, &liveness_path).map(Arc::new);
         let model_version = embedder_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -100,8 +108,19 @@ impl FacePipeline {
             restorer,
             person_detector,
             body_reid,
+            liveness,
             model_version,
         })
+    }
+
+    pub fn has_liveness(&self) -> bool {
+        self.liveness.is_some()
+    }
+
+    pub fn check_liveness(&self, img: &DynamicImage, bbox: &[f32; 4]) -> Option<f32> {
+        self.liveness
+            .as_ref()
+            .and_then(|l| l.check_liveness(img, bbox).ok())
     }
 
     pub fn model_version(&self) -> &str {
@@ -242,6 +261,11 @@ impl FacePipeline {
             } else {
                 None
             };
+            let liveness_score = if opts.is_live_mode {
+                self.check_liveness(img, &det.bbox)
+            } else {
+                None
+            };
             results.push(ExtractedFace {
                 bbox: det.bbox,
                 person_bbox,
@@ -251,6 +275,7 @@ impl FacePipeline {
                 crop_jpeg,
                 quality_score: qual.overall_score,
                 blur_score: qual.blur_score,
+                liveness_score,
             });
         }
 

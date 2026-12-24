@@ -1213,6 +1213,61 @@ impl PostgresRepo {
         Ok(rows)
     }
 
+    pub async fn list_persons_cursor(
+        &self,
+        user_id: Uuid,
+        query: Option<&str>,
+        limit: i64,
+        cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
+    ) -> AppResult<Vec<PersonRecord>> {
+        let pattern = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+        let (cursor_ts, cursor_id) = match cursor {
+            Some((ts, id)) => (Some(ts), Some(id)),
+            None => (None, None),
+        };
+
+        let rows = sqlx::query_as::<_, PersonRecord>(
+            r#"
+            SELECT p.id, p.user_id, p.name, p.bio, p.about, p.location, p.occupation, p.tags, p.social_links,
+                   p.primary_face_path,
+                   (p.face_count + COALESCE((
+                       SELECT SUM(c.face_count)::INT
+                       FROM persons c
+                       WHERE c.linked_to_person_id = p.id AND c.user_id = $1
+                   ), 0)) AS face_count,
+                   p.is_watchlist, p.watchlist_reason, p.custom_fields,
+                   p.created_at, p.updated_at
+            FROM persons p
+            WHERE p.user_id = $1
+              AND p.linked_to_person_id IS NULL
+              AND (
+                $2::TEXT IS NULL
+                OR p.name ILIKE $2
+                OR p.bio ILIKE $2
+                OR p.about ILIKE $2
+                OR p.location ILIKE $2
+                OR p.occupation ILIKE $2
+                OR p.social_links ILIKE $2
+              )
+              AND ($4::TIMESTAMPTZ IS NULL OR (p.updated_at, p.id) < ($4, $5))
+            ORDER BY p.updated_at DESC, p.id DESC
+            LIMIT $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(pattern)
+        .bind(limit)
+        .bind(cursor_ts)
+        .bind(cursor_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows)
+    }
+
     pub async fn get_person(&self, person_id: Uuid, user_id: Uuid) -> AppResult<Option<PersonRecord>> {
         let row = sqlx::query_as::<_, PersonRecord>(
             r#"
@@ -1892,6 +1947,46 @@ impl PostgresRepo {
         .bind(type_filter)
         .bind(limit)
         .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows)
+    }
+
+    pub async fn list_media_cursor(
+        &self,
+        user_id: Uuid,
+        status: Option<&str>,
+        media_type: Option<&str>,
+        limit: i64,
+        cursor: Option<(chrono::DateTime<chrono::Utc>, Uuid)>,
+    ) -> AppResult<Vec<MediaRecord>> {
+        let status_filter = status.map(str::trim).filter(|s| !s.is_empty());
+        let type_filter = media_type.map(str::trim).filter(|s| !s.is_empty());
+        let (cursor_ts, cursor_id) = match cursor {
+            Some((ts, id)) => (Some(ts), Some(id)),
+            None => (None, None),
+        };
+
+        let rows = sqlx::query_as::<_, MediaRecord>(
+            r#"
+            SELECT id, user_id, media_type, original_filename, mime_type, storage_path,
+                   status, faces_detected, error_message, sha256_hash, hash_verified_at, created_at, updated_at
+            FROM media_files
+            WHERE user_id = $1
+              AND ($2::TEXT IS NULL OR status = $2)
+              AND ($3::TEXT IS NULL OR media_type = $3)
+              AND ($5::TIMESTAMPTZ IS NULL OR (created_at, id) < ($5, $6))
+            ORDER BY created_at DESC, id DESC
+            LIMIT $4
+            "#,
+        )
+        .bind(user_id)
+        .bind(status_filter)
+        .bind(type_filter)
+        .bind(limit)
+        .bind(cursor_ts)
+        .bind(cursor_id)
         .fetch_all(&self.pool)
         .await?;
 

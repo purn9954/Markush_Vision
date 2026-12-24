@@ -19,6 +19,15 @@ pub struct PersonsQuery {
     pub q: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+fn parse_cursor(raw: Option<&str>) -> Option<(chrono::DateTime<chrono::Utc>, Uuid)> {
+    let s = raw?.trim();
+    let (ts_str, id_str) = s.split_once('|')?;
+    let ts = chrono::DateTime::parse_from_rfc3339(ts_str).ok()?.with_timezone(&chrono::Utc);
+    let id = Uuid::parse_str(id_str).ok()?;
+    Some((ts, id))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,7 +49,7 @@ pub struct UpdatePersonBody {
     pub custom_fields: Option<Value>,
 }
 
-/// GET /api/v1/persons?q=...&limit=...&offset=...
+/// GET /api/v1/persons?q=...&limit=...&offset=...&cursor=...
 pub async fn list_persons(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -49,12 +58,29 @@ pub async fn list_persons(
     let user_id = resolve_user(&headers, &state.pg).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
     let offset = query.offset.unwrap_or(0).max(0);
+    let parsed_cursor = parse_cursor(query.cursor.as_deref());
 
-    let persons = state
-        .pg
-        .list_persons(user_id, query.q.as_deref(), limit, offset)
-        .await?;
-    Ok(Json(json!({ "persons": persons })))
+    let persons = if parsed_cursor.is_some() || query.offset.is_none() {
+        state
+            .pg
+            .list_persons_cursor(user_id, query.q.as_deref(), limit, parsed_cursor)
+            .await?
+    } else {
+        state
+            .pg
+            .list_persons(user_id, query.q.as_deref(), limit, offset)
+            .await?
+    };
+
+    let next_cursor = if persons.len() as i64 == limit {
+        persons
+            .last()
+            .map(|p| format!("{}|{}", p.updated_at.to_rfc3339(), p.id))
+    } else {
+        None
+    };
+
+    Ok(Json(json!({ "persons": persons, "next_cursor": next_cursor })))
 }
 
 /// POST /api/v1/persons

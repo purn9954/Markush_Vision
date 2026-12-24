@@ -248,6 +248,15 @@ pub struct MediaListQuery {
     pub media_type: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+fn parse_media_cursor(raw: Option<&str>) -> Option<(chrono::DateTime<chrono::Utc>, Uuid)> {
+    let s = raw?.trim();
+    let (ts_str, id_str) = s.split_once('|')?;
+    let ts = chrono::DateTime::parse_from_rfc3339(ts_str).ok()?.with_timezone(&chrono::Utc);
+    let id = Uuid::parse_str(id_str).ok()?;
+    Some((ts, id))
 }
 
 /// GET /api/v1/media
@@ -259,11 +268,35 @@ pub async fn list_media(
     let user_id = resolve_user(&headers, &state.pg).await?;
     let limit = q.limit.unwrap_or(60).clamp(1, 200);
     let offset = q.offset.unwrap_or(0).max(0);
-    let media = state
-        .pg
-        .list_media(user_id, q.status.as_deref(), q.media_type.as_deref(), limit, offset)
-        .await?;
-    Ok(Json(json!({ "media": media })))
+    let parsed_cursor = parse_media_cursor(q.cursor.as_deref());
+
+    let media = if parsed_cursor.is_some() || q.offset.is_none() {
+        state
+            .pg
+            .list_media_cursor(
+                user_id,
+                q.status.as_deref(),
+                q.media_type.as_deref(),
+                limit,
+                parsed_cursor,
+            )
+            .await?
+    } else {
+        state
+            .pg
+            .list_media(user_id, q.status.as_deref(), q.media_type.as_deref(), limit, offset)
+            .await?
+    };
+
+    let next_cursor = if media.len() as i64 == limit {
+        media
+            .last()
+            .map(|m| format!("{}|{}", m.created_at.to_rfc3339(), m.id))
+    } else {
+        None
+    };
+
+    Ok(Json(json!({ "media": media, "next_cursor": next_cursor })))
 }
 
 #[derive(Debug, Deserialize)]

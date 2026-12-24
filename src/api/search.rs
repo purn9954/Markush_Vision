@@ -226,6 +226,7 @@ pub async fn search_by_face(
             "det_confidence": item.face.confidence,
             "quality_score": item.face.quality_score,
             "blur_score": item.face.blur_score,
+            "liveness_score": item.face.liveness_score,
             "frame_timestamp_ms": item.frame_timestamp_ms,
             "observations": item.observations,
             "crop_data_url": crop_data_url,

@@ -914,6 +914,7 @@ export interface CctvAlertEvent {
   matched_person: string;
   similarity: number;
   snapshot_url: string;
+  snapshot_jpeg_b64?: string;
   timestamp: string;
 }
 

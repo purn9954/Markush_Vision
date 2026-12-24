@@ -59,9 +59,12 @@ export function FaceScanLoader({
   const activeSecondaryUrl = secondaryPreviewUrl;
   const stages = STAGES_BY_MODE[mode];
   const [pct, setPct] = useState(1);
+  const [extended, setExtended] = useState(false);
 
   useEffect(() => {
     setPct(4);
+    setExtended(false);
+    const extTimer = window.setTimeout(() => setExtended(true), 45000);
     const timer = window.setInterval(() => {
       setPct((prev) => {
         if (prev >= 97) return 97;
@@ -69,7 +72,10 @@ export function FaceScanLoader({
         return Math.min(97, prev + delta);
       });
     }, 150);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(extTimer);
+    };
   }, [mode, activeFilename, currentFileIndex]);
 
   const displayPct =
@@ -106,6 +112,11 @@ export function FaceScanLoader({
           <span style={{ fontWeight: 600, fontSize: "0.92rem" }}>
             {TITLE_BY_MODE[mode]}
           </span>
+          {extended && pct >= 97 && (
+            <span className="mono" style={{ fontSize: "0.72rem", color: "var(--warn)" }}>
+              Extended processing…
+            </span>
+          )}
           {totalFiles && totalFiles > 0 && (
             <span className="mono" style={{ fontSize: "0.74rem", color: "var(--muted)" }}>
               ({Math.min((currentFileIndex ?? 0) + 1, totalFiles)} / {totalFiles}

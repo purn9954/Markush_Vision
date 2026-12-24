@@ -458,7 +458,7 @@ export function SurveillancePage({ userId }: { userId: string }) {
 
         {alerts.length === 0 ? (
           <div style={{ color: "var(--muted)", fontSize: "0.84rem" }}>
-            Waiting for watchlist detections (≥75% similarity) over WebSocket...
+            Waiting for watchlist detections over WebSocket...
           </div>
         ) : (
           <div style={{ display: "grid", gap: 10, maxHeight: "75vh", overflowY: "auto" }}>
@@ -480,6 +480,19 @@ export function SurveillancePage({ userId }: { userId: string }) {
                     {(a.similarity * 100).toFixed(1)}%
                   </span>
                 </div>
+                {a.snapshot_jpeg_b64 && (
+                  <img
+                    src={`data:image/jpeg;base64,${a.snapshot_jpeg_b64}`}
+                    alt={`Alert frame from ${a.camera_name}`}
+                    style={{
+                      width: "100%",
+                      maxHeight: 140,
+                      objectFit: "cover",
+                      borderRadius: 4,
+                      border: "1px solid var(--border)",
+                    }}
+                  />
+                )}
                 <Link
                   to={`/persons/${a.person_id}`}
                   style={{ fontWeight: 700, color: "#E6EDF3", textDecoration: "none", fontSize: "0.9rem" }}

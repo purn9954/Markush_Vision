@@ -43,7 +43,7 @@ export function FaceDetectionOverlay({
   return (
     <div
       style={{
-        background: "#06090d",
+        background: "var(--surface-alt, #0D131F)",
         border: "1px solid var(--border)",
         borderRadius: 5,
         overflow: "hidden",

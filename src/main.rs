@@ -188,6 +188,11 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            let _ = sqlx::query(
+                "DELETE FROM cctv_sightings WHERE created_at < NOW() - INTERVAL '30 days'",
+            )
+            .execute(sweep_pg.pool())
+            .await;
         }
     });
 

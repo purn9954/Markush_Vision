@@ -637,6 +637,14 @@ impl PostgresRepo {
         .execute(&pool)
         .await?;
 
+        if sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm").execute(&pool).await.is_ok() {
+            let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_persons_name_trgm ON persons USING gin (name gin_trgm_ops)").execute(&pool).await;
+            let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_persons_location_trgm ON persons USING gin (location gin_trgm_ops)").execute(&pool).await;
+            let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_persons_occupation_trgm ON persons USING gin (occupation gin_trgm_ops)").execute(&pool).await;
+        }
+        let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_persons_user_updated ON persons (user_id, updated_at DESC) WHERE linked_to_person_id IS NULL").execute(&pool).await;
+        let _ = sqlx::query("CREATE INDEX IF NOT EXISTS idx_media_files_user_created ON media_files (user_id, created_at DESC)").execute(&pool).await;
+
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS watchlist_members (

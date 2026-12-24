@@ -1493,9 +1493,24 @@ impl PostgresRepo {
         .await?;
 
         sqlx::query(
-            "UPDATE investigation_subjects SET person_id = $1 WHERE user_id = $2 AND person_id = ANY($3)",
+            r#"
+            INSERT INTO investigation_persons (user_id, investigation_id, person_id, match_status, similarity, source_filename, note)
+            SELECT DISTINCT ON (investigation_id)
+                user_id, investigation_id, $1, match_status, similarity, source_filename, note
+            FROM investigation_persons
+            WHERE user_id = $2 AND person_id = ANY($3)
+            ON CONFLICT (investigation_id, person_id) DO NOTHING
+            "#,
         )
         .bind(target_id)
+        .bind(user_id)
+        .bind(&source_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM investigation_persons WHERE user_id = $1 AND person_id = ANY($2)",
+        )
         .bind(user_id)
         .bind(&source_ids)
         .execute(&mut *tx)

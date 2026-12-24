@@ -1516,12 +1516,16 @@ export interface IntegrityCheckResponse {
   orphaned_qdrant_vectors: number;
   missing_qdrant_vectors: number;
   missing_disk_files: number;
+  missing_media_files?: number;
   face_count_mismatches: number;
 }
 
 export interface IntegrityRepairResponse {
   deleted_orphan_vectors: number;
   deleted_missing_faces: number;
+  deleted_missing_media?: number;
+  deleted_orphan_files?: number;
+  repaired_primary_faces?: number;
   fixed_face_counts: number;
 }
 

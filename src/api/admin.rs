@@ -521,6 +521,13 @@ pub async fn check_integrity(
     .fetch_all(state.pg.pool())
     .await?;
 
+    let db_media: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, storage_path FROM media_files WHERE user_id = $1 AND storage_path != 'investigation_batch'",
+    )
+    .bind(user_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
     let face_count_mismatches: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*)::BIGINT
@@ -547,11 +554,16 @@ pub async fn check_integrity(
         .filter(|(_, qid, _)| !qdrant_point_set.contains(qid))
         .count();
 
-    let missing_disk_files = tokio::task::spawn_blocking(move || {
-        db_faces
+    let (missing_disk_files, missing_media_files) = tokio::task::spawn_blocking(move || {
+        let missing_faces = db_faces
             .into_iter()
             .filter(|(_, _, crop)| !storage_root.join(crop).exists())
-            .count()
+            .count();
+        let missing_media = db_media
+            .into_iter()
+            .filter(|(_, path)| !storage_root.join(path).exists())
+            .count();
+        (missing_faces, missing_media)
     })
     .await
     .map_err(|e| AppError::Internal(e.into()))?;
@@ -560,12 +572,14 @@ pub async fn check_integrity(
         "healthy": orphaned_qdrant_vectors == 0
             && missing_qdrant_vectors == 0
             && missing_disk_files == 0
+            && missing_media_files == 0
             && face_count_mismatches == 0,
         "db_faces_checked": db_point_set.len(),
         "qdrant_vectors_checked": qdrant_point_set.len(),
         "orphaned_qdrant_vectors": orphaned_qdrant_vectors,
         "missing_qdrant_vectors": missing_qdrant_vectors,
         "missing_disk_files": missing_disk_files,
+        "missing_media_files": missing_media_files,
         "face_count_mismatches": face_count_mismatches
     })))
 }
@@ -624,7 +638,7 @@ pub async fn run_integrity_repair_for_user(
 
     // Also remove orphaned crop files in `<user_id>/faces/` with no matching DB row
     let faces_dir = storage_root_owned.join(user_id.to_string()).join("faces");
-    let sr_for_orphan = storage_root_owned;
+    let sr_for_orphan = storage_root_owned.clone();
     let deleted_orphan_files = tokio::task::spawn_blocking(move || {
         let mut deleted = 0usize;
         if let Ok(person_dirs) = std::fs::read_dir(&faces_dir) {
@@ -654,6 +668,76 @@ pub async fn run_integrity_repair_for_user(
     .await
     .unwrap_or(0);
 
+    // Remove media_files rows whose original media file no longer exists on disk (and their faces/vectors)
+    let db_media: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, storage_path FROM media_files WHERE user_id = $1 AND storage_path != 'investigation_batch'",
+    )
+    .bind(user_id)
+    .fetch_all(pg.pool())
+    .await?;
+    let sr_for_media = storage_root_owned.clone();
+    let missing_media_ids: Vec<Uuid> = tokio::task::spawn_blocking(move || {
+        db_media
+            .into_iter()
+            .filter(|(_, path)| !sr_for_media.join(path).exists())
+            .map(|(mid, _)| mid)
+            .collect()
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.into()))?;
+
+    let deleted_missing_media = missing_media_ids.len();
+    if !missing_media_ids.is_empty() {
+        let media_face_qids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT qdrant_point_id FROM faces WHERE user_id = $1 AND media_id = ANY($2)",
+        )
+        .bind(user_id)
+        .bind(&missing_media_ids)
+        .fetch_all(pg.pool())
+        .await
+        .unwrap_or_default();
+        for chunk in media_face_qids.chunks(200) {
+            let _ = qdrant.delete_points_by_ids(chunk).await;
+        }
+        sqlx::query("DELETE FROM faces WHERE user_id = $1 AND media_id = ANY($2)")
+            .bind(user_id)
+            .bind(&missing_media_ids)
+            .execute(pg.pool())
+            .await?;
+        sqlx::query("DELETE FROM media_files WHERE user_id = $1 AND id = ANY($2)")
+            .bind(user_id)
+            .bind(&missing_media_ids)
+            .execute(pg.pool())
+            .await?;
+    }
+
+    // Repair persons.primary_face_path when its crop row was deleted
+    let repaired_primary_faces = sqlx::query(
+        r#"
+        UPDATE persons p
+        SET primary_face_path = (
+                SELECT f.crop_path
+                FROM faces f
+                WHERE f.person_id = p.id AND f.user_id = $1
+                ORDER BY f.quality_score DESC, f.created_at DESC
+                LIMIT 1
+            ),
+            updated_at = NOW()
+        WHERE p.user_id = $1
+          AND p.primary_face_path IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM faces f
+              WHERE f.person_id = p.id
+                AND f.user_id = $1
+                AND f.crop_path = p.primary_face_path
+          )
+        "#,
+    )
+    .bind(user_id)
+    .execute(pg.pool())
+    .await?
+    .rows_affected();
+
     // Recalculate persons.face_count accurately
     let fixed_face_counts = sqlx::query(
         r#"
@@ -672,7 +756,9 @@ pub async fn run_integrity_repair_for_user(
     Ok(json!({
         "deleted_orphan_vectors": deleted_orphan_vectors,
         "deleted_missing_faces": deleted_missing_faces,
+        "deleted_missing_media": deleted_missing_media,
         "deleted_orphan_files": deleted_orphan_files,
+        "repaired_primary_faces": repaired_primary_faces,
         "fixed_face_counts": fixed_face_counts
     }))
 }

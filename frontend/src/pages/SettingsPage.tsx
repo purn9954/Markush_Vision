@@ -145,7 +145,7 @@ export function SettingsPage({ userId }: { userId: string }) {
     try {
       const res = await repairIntegrity(userId);
       notify(
-        `Repaired: ${res.deleted_orphan_vectors} orphan vectors, ${res.deleted_missing_faces} missing-file rows, ${res.fixed_face_counts} face counts.`,
+        `Repaired: ${res.deleted_orphan_vectors} orphan vectors, ${res.deleted_missing_faces} missing faces, ${res.deleted_missing_media ?? 0} missing media, ${res.repaired_primary_faces ?? 0} primary avatars, ${res.fixed_face_counts} face counts.`,
         "ok"
       );
       const refreshed = await checkIntegrity(userId);
@@ -748,6 +748,7 @@ export function SettingsPage({ userId }: { userId: string }) {
             <div>ORPHANED QDRANT VECTORS: <strong style={{ color: integrity.orphaned_qdrant_vectors > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.orphaned_qdrant_vectors}</strong></div>
             <div>MISSING QDRANT VECTORS: <strong style={{ color: integrity.missing_qdrant_vectors > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.missing_qdrant_vectors}</strong></div>
             <div>MISSING DISK FILES: <strong style={{ color: integrity.missing_disk_files > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.missing_disk_files}</strong></div>
+            <div>MISSING MEDIA FILES: <strong style={{ color: (integrity.missing_media_files ?? 0) > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.missing_media_files ?? 0}</strong></div>
             <div>FACE COUNT MISMATCHES: <strong style={{ color: integrity.face_count_mismatches > 0 ? "#FF5263" : "#20D6A0" }}>{integrity.face_count_mismatches}</strong></div>
           </div>
         )}

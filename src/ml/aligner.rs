@@ -111,17 +111,19 @@ fn estimate_similarity_transform(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> (f
 }
 
 fn bilinear_sample(img: &RgbImage, w: u32, h: u32, x: f32, y: f32) -> Rgb<u8> {
-    if x < 0.0 || y < 0.0 || x >= (w - 1) as f32 || y >= (h - 1) as f32 {
+    if w == 0 || h == 0 {
         return Rgb([0, 0, 0]);
     }
+    let xc = x.clamp(0.0, (w - 1) as f32);
+    let yc = y.clamp(0.0, (h - 1) as f32);
 
-    let x0 = x.floor() as u32;
-    let y0 = y.floor() as u32;
+    let x0 = xc.floor() as u32;
+    let y0 = yc.floor() as u32;
     let x1 = (x0 + 1).min(w - 1);
     let y1 = (y0 + 1).min(h - 1);
 
-    let fx = x - x0 as f32;
-    let fy = y - y0 as f32;
+    let fx = xc - x0 as f32;
+    let fy = yc - y0 as f32;
 
     let p00 = img.get_pixel(x0, y0);
     let p10 = img.get_pixel(x1, y0);

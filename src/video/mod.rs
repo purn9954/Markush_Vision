@@ -113,7 +113,18 @@ pub fn upsert_best_video_track(
                     && sim >= dedup_threshold * 0.65
             })
             .unwrap_or(false);
-        if sim >= dedup_threshold || spatial_match {
+        let body_reid_match = match (
+            &candidate.body_embedding,
+            &track.best_face.body_embedding,
+            track.observations.last(),
+        ) {
+            (Some(cb), Some(tb), Some(last)) => {
+                (timestamp_ms - last.timestamp_ms).abs() <= 2000
+                    && cosine_similarity(cb, tb) >= 0.72
+            }
+            _ => false,
+        };
+        if sim >= dedup_threshold || spatial_match || body_reid_match {
             track.observations.push(obs);
             track
                 .top_embeddings

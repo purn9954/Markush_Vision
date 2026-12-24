@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { VirtualGrid } from "../components/ui/VirtualGrid";
 import {
   CoAppearancePair,
   DuplicateSuggestion,
@@ -624,11 +625,16 @@ export function PersonsPage({ userId }: { userId: string }) {
           description="Try clearing the search query or switch filter chips."
         />
       ) : view === "grid" ? (
-        <div className="grid">
-          {filtered.map((p) => {
+        <VirtualGrid
+          items={filtered}
+          minColWidth={220}
+          gap={14}
+          estimateRowHeight={400}
+          getKey={(p) => p.id}
+          renderItem={(p) => {
             const isChecked = selectedIds.includes(p.id);
             return (
-              <div key={p.id} className="card-select-wrap">
+              <div className="card-select-wrap">
                 <button
                   type="button"
                   className={`card-checkbox ${isChecked ? "checked" : ""}`}
@@ -725,8 +731,8 @@ export function PersonsPage({ userId }: { userId: string }) {
                 </Link>
               </div>
             );
-          })}
-        </div>
+          }}
+        />
       ) : (
         <div className="card" style={{ padding: 0, overflow: "hidden" }}>
           {filtered.map((p) => (

@@ -1,5 +1,7 @@
 use image::{Rgb, RgbImage};
 
+pub const BLUR_THRESHOLD: f32 = 45.0;
+
 #[derive(Debug, Clone, Copy)]
 pub struct FaceQuality {
     pub blur_score: f32,     // Laplacian variance (higher = sharper)
@@ -90,7 +92,7 @@ pub fn compute_face_quality(
         blur_score,
         symmetry_score,
         overall_score,
-        is_blurry: blur_score < 55.0,
+        is_blurry: blur_score < BLUR_THRESHOLD,
     }
 }
 

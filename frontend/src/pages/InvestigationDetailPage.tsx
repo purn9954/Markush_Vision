@@ -1,5 +1,6 @@
 import { ChangeEvent, FormEvent, PointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
+import { VirtualGrid } from "../components/ui/VirtualGrid";
 import {
   analyzeInvestigationMedia,
   approveInvestigationFaces,
@@ -2103,11 +2104,14 @@ export function InvestigationDetailPage({ userId }: Props) {
                 description="Clear the search query or switch the subject filter."
               />
             ) : (
-              <>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 290px), 1fr))", gap: "12px" }}>
-                  {filteredSubjects.slice(0, subjectsLimit).map((p) => (
+              <VirtualGrid
+                items={filteredSubjects}
+                minColWidth={290}
+                gap={12}
+                estimateRowHeight={165}
+                getKey={(p) => p.id}
+                renderItem={(p) => (
                   <div
-                    key={p.id}
                     style={{
                       background: "#080B0F",
                       border: `1px solid ${p.is_watchlist ? "#FF5263" : "#263443"}`,
@@ -2217,20 +2221,8 @@ export function InvestigationDetailPage({ userId }: Props) {
                       </Link>
                     </div>
                   </div>
-                ))}
-                </div>
-                {filteredSubjects.length > subjectsLimit && (
-                  <div style={{ display: "flex", justifyContent: "center", paddingTop: "8px" }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary"
-                      onClick={() => setSubjectsLimit((n) => n + 48)}
-                    >
-                      Load 48 More (Showing {Math.min(subjectsLimit, filteredSubjects.length)} / {filteredSubjects.length})
-                    </button>
-                  </div>
                 )}
-              </>
+              />
             )}
           </div>
         </div>

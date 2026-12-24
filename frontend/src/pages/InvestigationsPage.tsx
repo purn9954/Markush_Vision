@@ -1,10 +1,15 @@
 import { FormEvent, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
+  clusterUnknowns,
   createInvestigation,
   deleteInvestigation,
   InvestigationRecord,
   listInvestigations,
+  listUnknownClusters,
+  mergeUnknownCluster,
+  storageUrl,
+  UnknownClusterRecord,
 } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EmptyState } from "../components/EmptyState";
@@ -42,6 +47,48 @@ export function InvestigationsPage({ userId }: Props) {
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [unknownClusters, setUnknownClusters] = useState<UnknownClusterRecord[]>([]);
+  const [clusteringUnknowns, setClusteringUnknowns] = useState(false);
+  const [mergingClusterId, setMergingClusterId] = useState<string | null>(null);
+
+  useEffect(() => {
+    listUnknownClusters(userId)
+      .then(setUnknownClusters)
+      .catch(() => {});
+  }, [userId]);
+
+  async function handleRunUnknownClustering() {
+    setClusteringUnknowns(true);
+    try {
+      const res = await clusterUnknowns(userId);
+      setUnknownClusters(res.clusters);
+      notify(
+        res.clusters.length === 0
+          ? `Scanned ${res.scanned_unknowns} unknown profiles — no cross-case clusters found.`
+          : `Found ${res.clusters.length} cross-case unknown cluster(s) from ${res.scanned_unknowns} unnamed profiles.`,
+        "ok"
+      );
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setClusteringUnknowns(false);
+    }
+  }
+
+  async function handleMergeCluster(c: UnknownClusterRecord) {
+    setMergingClusterId(c.id);
+    try {
+      const targetId = c.suggested_person?.id;
+      const newName = targetId ? undefined : window.prompt("Enter a name for this merged subject (or leave blank to keep unnamed):") ?? undefined;
+      await mergeUnknownCluster(userId, c.id, targetId ? { target_person_id: targetId } : { new_name: newName });
+      setUnknownClusters((prev) => prev.filter((x) => x.id !== c.id));
+      notify(`Merged ${c.member_count} unknown appearances into 1 unified profile.`, "ok");
+    } catch (err) {
+      notify((err as Error).message, "err");
+    } finally {
+      setMergingClusterId(null);
+    }
+  }
 
   const [caseNumber, setCaseNumber] = useState("");
   const [title, setTitle] = useState("");
@@ -635,6 +682,87 @@ export function InvestigationsPage({ userId }: Props) {
           })}
         </div>
       )}
+
+      {/* Cross-Case Unknown Subject Auto-Clustering */}
+      <div className="card" style={{ marginTop: 18 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+          <div>
+            <h3 style={{ margin: 0 }}>Cross-Case Unknown Subject Clusters</h3>
+            <div style={{ fontSize: "0.82rem", color: "var(--muted)", marginTop: 2 }}>
+              Automatically group recurring unnamed faces across separate investigations &amp; media, and flag matches to known profiles.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn"
+            disabled={clusteringUnknowns}
+            onClick={() => void handleRunUnknownClustering()}
+          >
+            {clusteringUnknowns ? "Clustering Unknowns..." : "Scan & Cluster Unknowns"}
+          </button>
+        </div>
+
+        {unknownClusters.length === 0 ? (
+          <div style={{ color: "var(--muted)", fontSize: "0.84rem" }}>
+            No open cross-case unknown clusters yet. Click <strong>Scan &amp; Cluster Unknowns</strong> to analyze unnamed subjects.
+          </div>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 300px), 1fr))", gap: 12 }}>
+            {unknownClusters.map((c) => (
+              <div
+                key={c.id}
+                style={{
+                  background: "#080B0F",
+                  border: `1px solid ${c.suggested_person ? "#20D6A0" : "#263443"}`,
+                  borderRadius: 6,
+                  padding: 12,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <strong style={{ fontSize: "0.9rem" }}>{c.label}</strong>
+                  <span className="mono" style={{ fontSize: "0.72rem", color: "#00C8FF" }}>
+                    {c.member_count} faces · {c.case_count} case(s)
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {c.members.slice(0, 6).map((m) => (
+                    <Link key={m.person_id} to={`/persons/${m.person_id}`} title={`Similarity ${(m.similarity * 100).toFixed(0)}%`}>
+                      <img
+                        src={storageUrl(m.primary_face_path)}
+                        alt="Unknown member"
+                        loading="lazy"
+                        style={{ width: 46, height: 46, objectFit: "cover", borderRadius: 4, border: "1px solid #263443" }}
+                      />
+                    </Link>
+                  ))}
+                </div>
+                {c.suggested_person && (
+                  <div className="mono" style={{ fontSize: "0.74rem", color: "#20D6A0" }}>
+                    MATCHES KNOWN: <strong>{c.suggested_person.name}</strong> (
+                    {((c.suggested_similarity ?? 0) * 100).toFixed(1)}%)
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={mergingClusterId === c.id}
+                  onClick={() => void handleMergeCluster(c)}
+                  style={{ fontSize: "0.76rem", padding: "6px 10px" }}
+                >
+                  {mergingClusterId === c.id
+                    ? "Merging..."
+                    : c.suggested_person
+                    ? `Merge into ${c.suggested_person.name}`
+                    : "Merge & Name Cluster"}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

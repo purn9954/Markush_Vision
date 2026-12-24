@@ -1652,3 +1652,80 @@ export async function autoLinkCoAppearances(
     body: JSON.stringify({ min_shared_media: minSharedMedia }),
   });
 }
+
+export interface PersonTimelineEvent {
+  kind: "media" | "investigation" | "cctv";
+  timestamp: string;
+  title: string;
+  subtitle: string;
+  similarity?: number | null;
+  quality_score?: number;
+  media_id?: string;
+  crop_path?: string;
+  frame_timestamp_ms?: number | null;
+  investigation_id?: string;
+  note?: string | null;
+  camera_id?: string;
+  snapshot_url?: string | null;
+}
+
+export async function getPersonTimeline(
+  userId: string,
+  personId: string
+): Promise<PersonTimelineEvent[]> {
+  const res = await apiFetch<{ events: PersonTimelineEvent[] }>(
+    `/api/v1/persons/${personId}/timeline`,
+    userId
+  );
+  return res.events || [];
+}
+
+export interface UnknownClusterMember {
+  person_id: string;
+  primary_face_path: string;
+  face_count: number;
+  similarity: number;
+}
+
+export interface UnknownClusterRecord {
+  id: string;
+  label: string;
+  representative_person_id?: string | null;
+  member_count: number;
+  case_count: number;
+  suggested_similarity?: number | null;
+  suggested_person?: PersonRecord | null;
+  created_at: string;
+  members: UnknownClusterMember[];
+}
+
+export async function listUnknownClusters(userId: string): Promise<UnknownClusterRecord[]> {
+  const res = await apiFetch<{ clusters: UnknownClusterRecord[] }>(
+    "/api/v1/investigations/unknown-clusters",
+    userId
+  );
+  return res.clusters || [];
+}
+
+export async function clusterUnknowns(
+  userId: string,
+  threshold?: number
+): Promise<{ scanned_unknowns: number; clusters: UnknownClusterRecord[] }> {
+  return apiFetch("/api/v1/investigations/cluster-unknowns", userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(threshold !== undefined ? { threshold } : {}),
+  });
+}
+
+export async function mergeUnknownCluster(
+  userId: string,
+  clusterId: string,
+  body: { target_person_id?: string; new_name?: string }
+): Promise<{ cluster_id: string; target_person_id: string; merged_count: number }> {
+  return apiFetch(`/api/v1/investigations/unknown-clusters/${clusterId}/merge`, userId, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}

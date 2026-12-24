@@ -1080,3 +1080,307 @@ pub async fn delete_investigation_note(
         .await?;
     Ok(Json(json!({ "deleted_note_id": note_id })))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct ClusterUnknownsBody {
+    pub threshold: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MergeUnknownClusterBody {
+    pub target_person_id: Option<Uuid>,
+    pub new_name: Option<String>,
+}
+
+async fn hydrate_unknown_clusters(
+    state: &AppState,
+    user_id: Uuid,
+) -> AppResult<Vec<Value>> {
+    let clusters: Vec<(
+        Uuid,
+        String,
+        Option<Uuid>,
+        i32,
+        i32,
+        Option<Uuid>,
+        Option<f32>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT id, label, representative_person_id, member_count, case_count,
+               suggested_person_id, suggested_similarity, created_at
+        FROM unknown_clusters
+        WHERE user_id = $1 AND status = 'open'
+        ORDER BY case_count DESC, member_count DESC, created_at DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let mut out = Vec::with_capacity(clusters.len());
+    for (cid, label, rep_id, member_count, case_count, sug_id, sug_sim, created_at) in clusters {
+        let members: Vec<(Uuid, String, i32, f32)> = sqlx::query_as(
+            r#"
+            SELECT p.id, p.primary_face_path, p.face_count, m.similarity
+            FROM unknown_cluster_members m
+            JOIN persons p ON p.id = m.person_id
+            WHERE m.cluster_id = $1 AND p.user_id = $2
+            ORDER BY m.similarity DESC
+            "#,
+        )
+        .bind(cid)
+        .bind(user_id)
+        .fetch_all(state.pg.pool())
+        .await?;
+
+        let suggested_person = match sug_id {
+            Some(pid) => state.pg.get_resolved_person(pid, user_id).await.ok().flatten(),
+            None => None,
+        };
+
+        out.push(json!({
+            "id": cid,
+            "label": label,
+            "representative_person_id": rep_id,
+            "member_count": member_count,
+            "case_count": case_count,
+            "suggested_similarity": sug_sim,
+            "suggested_person": suggested_person,
+            "created_at": created_at,
+            "members": members.into_iter().map(|(pid, face_path, fc, sim)| json!({
+                "person_id": pid,
+                "primary_face_path": face_path,
+                "face_count": fc,
+                "similarity": sim,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    Ok(out)
+}
+
+/// GET /api/v1/investigations/unknown-clusters
+pub async fn list_unknown_clusters(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let clusters = hydrate_unknown_clusters(&state, user_id).await?;
+    Ok(Json(json!({ "clusters": clusters })))
+}
+
+/// POST /api/v1/investigations/cluster-unknowns
+pub async fn cluster_unknowns(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<ClusterUnknownsBody>>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let settings_thresh = state.settings.read().await.face_match_threshold;
+    let threshold = body
+        .and_then(|b| b.0.threshold)
+        .unwrap_or((settings_thresh + 0.02).clamp(0.35, 0.70));
+
+    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        r#"
+        SELECT DISTINCT ON (f.person_id) f.person_id, f.qdrant_point_id
+        FROM faces f
+        JOIN persons p ON p.id = f.person_id
+        WHERE f.user_id = $1
+          AND p.linked_to_person_id IS NULL
+          AND (p.name IS NULL OR TRIM(p.name) = '')
+          AND p.face_count > 0
+        ORDER BY f.person_id, f.quality_score DESC
+        LIMIT 500
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let point_ids: Vec<Uuid> = rows.iter().map(|(_, qid)| *qid).collect();
+    let vec_map: std::collections::HashMap<Uuid, Vec<f32>> = state
+        .qdrant
+        .get_vectors_by_ids(&point_ids)
+        .await?
+        .into_iter()
+        .collect();
+
+    let items: Vec<(Uuid, Vec<f32>)> = rows
+        .into_iter()
+        .filter_map(|(pid, qid)| vec_map.get(&qid).map(|v| (pid, v.clone())))
+        .collect();
+
+    let n = items.len();
+    let mut visited = vec![false; n];
+    let mut components: Vec<Vec<(usize, f32)>> = Vec::new();
+
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        visited[i] = true;
+        let mut comp = vec![(i, 1.0f32)];
+        let mut queue = std::collections::VecDeque::from([i]);
+        while let Some(u) = queue.pop_front() {
+            for v in 0..n {
+                if visited[v] {
+                    continue;
+                }
+                let sim = crate::ml::embedder::cosine_similarity(&items[u].1, &items[v].1);
+                if sim >= threshold {
+                    visited[v] = true;
+                    comp.push((v, sim));
+                    queue.push_back(v);
+                }
+            }
+        }
+        if comp.len() >= 2 {
+            components.push(comp);
+        }
+    }
+
+    sqlx::query("DELETE FROM unknown_clusters WHERE user_id = $1 AND status = 'open'")
+        .bind(user_id)
+        .execute(state.pg.pool())
+        .await?;
+
+    for (idx, comp) in components.iter().enumerate() {
+        let rep_idx = comp[0].0;
+        let rep_pid = items[rep_idx].0;
+        let rep_emb = items[rep_idx].1.clone();
+        let member_pids: Vec<Uuid> = comp.iter().map(|(k, _)| items[*k].0).collect();
+
+        let case_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT investigation_id) FROM investigation_persons WHERE user_id = $1 AND person_id = ANY($2)",
+        )
+        .bind(user_id)
+        .bind(&member_pids)
+        .fetch_one(state.pg.pool())
+        .await?;
+
+        let mut sug_pid: Option<Uuid> = None;
+        let mut sug_sim: Option<f32> = None;
+        if let Ok(matches) = state
+            .qdrant
+            .search_user_faces(user_id, rep_emb, 10, settings_thresh)
+            .await
+        {
+            for m in matches {
+                if member_pids.contains(&m.person_id) {
+                    continue;
+                }
+                if let Ok(Some(p)) = state.pg.get_resolved_person(m.person_id, user_id).await {
+                    if p.name.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                        sug_pid = Some(p.id);
+                        sug_sim = Some(m.similarity);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let cid = Uuid::new_v4();
+        let label = format!("Unknown Subject Cluster #{}", idx + 1);
+        sqlx::query(
+            r#"
+            INSERT INTO unknown_clusters
+                (id, user_id, label, representative_person_id, member_count, case_count, suggested_person_id, suggested_similarity, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open')
+            "#,
+        )
+        .bind(cid)
+        .bind(user_id)
+        .bind(&label)
+        .bind(rep_pid)
+        .bind(comp.len() as i32)
+        .bind(case_count as i32)
+        .bind(sug_pid)
+        .bind(sug_sim)
+        .execute(state.pg.pool())
+        .await?;
+
+        for (k, sim) in comp {
+            sqlx::query(
+                "INSERT INTO unknown_cluster_members (cluster_id, person_id, similarity) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+            )
+            .bind(cid)
+            .bind(items[*k].0)
+            .bind(*sim)
+            .execute(state.pg.pool())
+            .await?;
+        }
+    }
+
+    let clusters = hydrate_unknown_clusters(&state, user_id).await?;
+    Ok(Json(json!({
+        "scanned_unknowns": n,
+        "clusters": clusters,
+    })))
+}
+
+/// POST /api/v1/investigations/unknown-clusters/:cluster_id/merge
+pub async fn merge_unknown_cluster(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(cluster_id): Path<Uuid>,
+    Json(body): Json<MergeUnknownClusterBody>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+    let member_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT person_id FROM unknown_cluster_members WHERE cluster_id = $1",
+    )
+    .bind(cluster_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    if member_ids.is_empty() {
+        return Err(AppError::NotFound("Cluster not found or has no members".to_string()));
+    }
+
+    let target_id = if let Some(tid) = body.target_person_id {
+        tid
+    } else {
+        let first_id = member_ids[0];
+        if let Some(name) = body.new_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query("UPDATE persons SET name = $3, updated_at = NOW() WHERE id = $1 AND user_id = $2")
+                .bind(first_id)
+                .bind(user_id)
+                .bind(name)
+                .execute(state.pg.pool())
+                .await?;
+        }
+        first_id
+    };
+
+    let point_ids = state
+        .pg
+        .bulk_merge_persons(user_id, &member_ids, target_id)
+        .await?;
+    if !point_ids.is_empty() {
+        state
+            .qdrant
+            .reassign_points_person(&point_ids, target_id)
+            .await?;
+    }
+    for pid in &member_ids {
+        if *pid != target_id {
+            let _ = state.qdrant.delete_person_centroid(*pid).await;
+        }
+    }
+
+    sqlx::query(
+        "UPDATE unknown_clusters SET status = 'resolved', updated_at = NOW() WHERE id = $1 AND user_id = $2",
+    )
+    .bind(cluster_id)
+    .bind(user_id)
+    .execute(state.pg.pool())
+    .await?;
+
+    Ok(Json(json!({
+        "cluster_id": cluster_id,
+        "target_person_id": target_id,
+        "merged_count": member_ids.len(),
+    })))
+}

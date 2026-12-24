@@ -99,7 +99,11 @@ impl ArcFaceEmbedder {
             }
         }
 
-        let raw_embeddings = self.embed_batch_raw(&batch_images)?;
+        // Chunk at 64 images (32 TTA face pairs) to cap peak ONNX Runtime activation RAM on large crowds
+        let mut raw_embeddings = Vec::with_capacity(batch_images.len());
+        for chunk in batch_images.chunks(64) {
+            raw_embeddings.extend(self.embed_batch_raw(chunk)?);
+        }
         if is_live_mode {
             return Ok(raw_embeddings.into_iter().map(|v| l2_normalize(&v)).collect());
         }

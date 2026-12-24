@@ -3,6 +3,7 @@ use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::error::{AppError, AppResult};
@@ -16,7 +17,8 @@ pub struct PersonBox {
 /// Optional YOLOv8-N ONNX whole-body person detector (`yolov8n.onnx`).
 /// Runs in parallel with SCRFD on the full image (COCO class 0 = person).
 pub struct YoloPersonDetector {
-    session: Mutex<Session>,
+    sessions: Vec<Mutex<Session>>,
+    next_idx: AtomicUsize,
     conf_threshold: f32,
     nms_threshold: f32,
 }
@@ -26,16 +28,21 @@ impl YoloPersonDetector {
         if !model_path.is_file() {
             return None;
         }
-        let session = Session::builder(env)
-            .ok()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .ok()?
-            .with_intra_threads(2)
-            .ok()?
-            .commit_from_file(model_path)
-            .ok()?;
+        let mut sessions = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let session = Session::builder(env)
+                .ok()?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .ok()?
+                .with_intra_threads(2)
+                .ok()?
+                .commit_from_file(model_path)
+                .ok()?;
+            sessions.push(Mutex::new(session));
+        }
         Some(Self {
-            session: Mutex::new(session),
+            sessions,
+            next_idx: AtomicUsize::new(0),
             conf_threshold: 0.35,
             nms_threshold: 0.45,
         })
@@ -62,8 +69,8 @@ impl YoloPersonDetector {
         let input_tensor = Tensor::from_array(([1usize, 3, 640, 640], input))
             .map_err(|e| AppError::Ml(format!("YOLOv8 tensor creation failed: {e}")))?;
 
-        let mut session = self
-            .session
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
+        let mut session = self.sessions[idx]
             .lock()
             .map_err(|_| AppError::Ml("YOLOv8 mutex poisoned".to_string()))?;
 
@@ -76,7 +83,7 @@ impl YoloPersonDetector {
             .map_err(|e| AppError::Ml(format!("YOLOv8 output extract failed: {e}")))?;
 
         // Standard YOLOv8 output: [1, 84, 8400] (4 box coords + 80 COCO class scores)
-        if shape.len() != 3 || shape[1] < 5 {
+        if shape.len() != 3 || shape[0] != 1 || shape[1] < 5 {
             return Ok(Vec::new());
         }
         let num_anchors = shape[2] as usize;

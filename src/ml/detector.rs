@@ -116,7 +116,7 @@ impl ScrfdDetector {
 
         let dynamic_size = if is_live_mode { 384 } else { self.input_size };
         let pass1 = self.run_single_pass(img, cfg, dynamic_size)?;
-        if is_live_mode || (!crowd_mode && !pass1.is_empty()) || (orig_w <= 900 && orig_h <= 900) {
+        if is_live_mode || (!crowd_mode && !pass1.is_empty()) || pass1.len() >= 5 || (orig_w <= 900 && orig_h <= 900) {
             return Ok(pass1);
         }
 
@@ -275,11 +275,18 @@ impl ScrfdDetector {
 pub fn nms(mut boxes: Vec<FaceDetection>, iou_threshold: f32) -> Vec<FaceDetection> {
     boxes.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     let mut keep = Vec::with_capacity(boxes.len());
+    let mut suppressed = vec![false; boxes.len()];
 
-    while let Some(best) = boxes.first().cloned() {
-        boxes.remove(0);
-        boxes.retain(|other| iou(&best.bbox, &other.bbox) <= iou_threshold);
-        keep.push(best);
+    for i in 0..boxes.len() {
+        if suppressed[i] {
+            continue;
+        }
+        keep.push(boxes[i].clone());
+        for j in (i + 1)..boxes.len() {
+            if !suppressed[j] && iou(&boxes[i].bbox, &boxes[j].bbox) > iou_threshold {
+                suppressed[j] = true;
+            }
+        }
     }
 
     keep

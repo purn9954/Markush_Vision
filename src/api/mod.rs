@@ -253,6 +253,7 @@ pub fn build_router(state: AppState) -> Router {
             get(persons::get_person_co_appearances),
         )
         .route("/api/v1/persons/:id/graph", get(persons::get_person_graph))
+        .route("/api/v1/persons/:id/timeline", get(persons::get_person_timeline))
         .route(
             "/api/v1/persons/:id",
             get(persons::get_person_detail)
@@ -285,6 +286,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/investigations",
             get(investigations::list_investigations).post(investigations::create_investigation),
+        )
+        .route(
+            "/api/v1/investigations/unknown-clusters",
+            get(investigations::list_unknown_clusters),
+        )
+        .route(
+            "/api/v1/investigations/cluster-unknowns",
+            post(investigations::cluster_unknowns),
+        )
+        .route(
+            "/api/v1/investigations/unknown-clusters/:cluster_id/merge",
+            post(investigations::merge_unknown_cluster),
         )
         .route(
             "/api/v1/investigations/:id",

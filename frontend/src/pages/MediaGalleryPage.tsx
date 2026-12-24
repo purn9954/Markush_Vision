@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { VirtualGrid } from "../components/ui/VirtualGrid";
 import {
   MediaRecord,
   deleteMedia,
@@ -234,11 +235,16 @@ export function MediaGalleryPage({ userId }: { userId: string }) {
           No media files found for this filter.
         </div>
       ) : (
-        <div className="grid">
-          {items.map((m, idx) => {
+        <VirtualGrid
+          items={items}
+          minColWidth={220}
+          gap={14}
+          estimateRowHeight={350}
+          getKey={(m) => m.id}
+          renderItem={(m, idx) => {
             const isChecked = selectedIds.includes(m.id);
             return (
-              <div key={m.id} className="card-select-wrap">
+              <div className="card-select-wrap">
                 <button
                   type="button"
                   className={`card-checkbox ${isChecked ? "checked" : ""}`}
@@ -332,8 +338,8 @@ export function MediaGalleryPage({ userId }: { userId: string }) {
                 </div>
               </div>
             );
-          })}
-        </div>
+          }}
+        />
       )}
 
       {hasMore && (

@@ -1432,3 +1432,143 @@ pub async fn set_custom_field_schema(
     let fields = state.pg.set_custom_field_schema(&body.fields).await?;
     Ok(Json(json!({ "fields": fields })))
 }
+
+/// GET /api/v1/persons/:id/timeline
+/// Unified chronological timeline across investigations, uploaded media/video, and RTSP CCTV cameras.
+pub async fn get_person_timeline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(person_id): Path<Uuid>,
+) -> AppResult<Json<Value>> {
+    let user_id = resolve_user(&headers, &state.pg).await?;
+
+    let media_rows: Vec<(
+        Uuid,
+        String,
+        String,
+        String,
+        Option<f32>,
+        f32,
+        Option<i64>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT f.media_id, m.media_type, m.original_filename, f.crop_path,
+               f.match_similarity, f.quality_score, f.frame_timestamp_ms, f.created_at
+        FROM faces f
+        JOIN media_files m ON m.id = f.media_id
+        JOIN persons p ON p.id = f.person_id
+        WHERE f.user_id = $1 AND (p.id = $2 OR p.linked_to_person_id = $2)
+        ORDER BY f.created_at DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(user_id)
+    .bind(person_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let inv_rows: Vec<(
+        Uuid,
+        String,
+        Option<String>,
+        String,
+        Option<f32>,
+        Option<String>,
+        Option<String>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT i.id, i.title, i.case_number, ip.match_status, ip.similarity,
+               ip.source_filename, ip.note, ip.created_at
+        FROM investigation_persons ip
+        JOIN investigations i ON i.id = ip.investigation_id
+        JOIN persons p ON p.id = ip.person_id
+        WHERE ip.user_id = $1 AND (p.id = $2 OR p.linked_to_person_id = $2)
+        ORDER BY ip.created_at DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(user_id)
+    .bind(person_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let cctv_rows: Vec<(
+        Uuid,
+        String,
+        f32,
+        Option<String>,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        r#"
+        SELECT c.camera_id, c.camera_name, c.similarity, c.snapshot_url, c.seen_at
+        FROM cctv_sightings c
+        JOIN persons p ON p.id = c.person_id
+        WHERE c.user_id = $1 AND (p.id = $2 OR p.linked_to_person_id = $2)
+        ORDER BY c.seen_at DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(user_id)
+    .bind(person_id)
+    .fetch_all(state.pg.pool())
+    .await?;
+
+    let mut events: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
+
+    for (media_id, media_type, filename, crop_path, sim, qual, ts_ms, created_at) in media_rows {
+        events.push((
+            created_at,
+            json!({
+                "kind": "media",
+                "timestamp": created_at,
+                "title": format!("{} Appearance: {}", media_type.to_uppercase(), filename),
+                "subtitle": ts_ms.map(|ms| format!("Video @ {:.1}s", ms as f64 / 1000.0)).unwrap_or_else(|| "Image Upload".to_string()),
+                "media_id": media_id,
+                "crop_path": crop_path,
+                "similarity": sim,
+                "quality_score": qual,
+                "frame_timestamp_ms": ts_ms,
+            }),
+        ));
+    }
+
+    for (inv_id, title, case_number, match_status, sim, src_file, note, created_at) in inv_rows {
+        events.push((
+            created_at,
+            json!({
+                "kind": "investigation",
+                "timestamp": created_at,
+                "title": format!("Case: {}", title),
+                "subtitle": format!("{}{} · {}", case_number.as_deref().unwrap_or("CASE"), src_file.as_deref().map(|s| format!(" · {s}")).unwrap_or_default(), match_status.to_uppercase()),
+                "investigation_id": inv_id,
+                "similarity": sim,
+                "note": note,
+            }),
+        ));
+    }
+
+    for (cam_id, cam_name, sim, snap_url, seen_at) in cctv_rows {
+        events.push((
+            seen_at,
+            json!({
+                "kind": "cctv",
+                "timestamp": seen_at,
+                "title": format!("CCTV Camera: {}", cam_name),
+                "subtitle": format!("Live RTSP Match ({:.1}%)", sim * 100.0),
+                "camera_id": cam_id,
+                "similarity": sim,
+                "snapshot_url": snap_url,
+            }),
+        ));
+    }
+
+    events.sort_by(|a, b| b.0.cmp(&a.0));
+    let sorted: Vec<Value> = events.into_iter().map(|(_, v)| v).collect();
+
+    Ok(Json(json!({
+        "person_id": person_id,
+        "events": sorted
+    })))
+}

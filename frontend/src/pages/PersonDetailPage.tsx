@@ -7,6 +7,7 @@ import {
   PersonFileRecord,
   PersonInvestigationBadge,
   PersonRecord,
+  PersonTimelineEvent,
   SocialLink,
   WebSearchResponse,
   applyWebSearchToPerson,
@@ -15,6 +16,7 @@ import {
   deletePersonFile,
   getCustomFieldSchema,
   getPersonCoAppearances,
+  getPersonTimeline,
   verifyMediaHash,
   getPersonDetail,
   importWikipediaProfile,
@@ -112,11 +114,18 @@ export function PersonDetailPage({ userId }: { userId: string }) {
   // Pin to Dashboard State (max 6, synced in PostgreSQL across desktop & phone)
   const [pinnedIds, setPinnedIds] = useState<string[]>([]);
   const [visibleFaceCount, setVisibleFaceCount] = useState(24);
+  const [timelineEvents, setTimelineEvents] = useState<PersonTimelineEvent[]>([]);
+  const [timelineFilter, setTimelineFilter] = useState<"all" | "investigation" | "media" | "cctv">("all");
   useEffect(() => {
     setVisibleFaceCount(24);
     listPinnedPersons(userId)
       .then((res) => setPinnedIds(res.persons.map((p) => p.id)))
       .catch(() => {});
+    if (id) {
+      getPersonTimeline(userId, id)
+        .then(setTimelineEvents)
+        .catch(() => setTimelineEvents([]));
+    }
   }, [userId, id]);
 
   const [confirmAction, setConfirmAction] = useState<
@@ -1837,6 +1846,87 @@ export function PersonDetailPage({ userId }: { userId: string }) {
             </div>
           </div>
         )}
+
+        {/* Cross-Case & Cross-Camera Subject Timeline */}
+        <div
+          style={{
+            marginBottom: 16,
+            padding: 14,
+            background: "#080B0F",
+            border: "1px solid #263443",
+            borderRadius: 6,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+            <div className="mono" style={{ fontSize: "0.78rem", fontWeight: 700, color: "#00C8FF" }}>
+              CROSS-CASE &amp; CROSS-CAMERA TIMELINE ({timelineEvents.length})
+            </div>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {(["all", "investigation", "media", "cctv"] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`btn ${timelineFilter === k ? "" : "btn-secondary"}`}
+                  style={{ padding: "3px 9px", fontSize: "0.72rem" }}
+                  onClick={() => setTimelineFilter(k)}
+                >
+                  {k === "all" ? "All" : k === "investigation" ? "Cases" : k === "media" ? "Media / Video" : "CCTV"}
+                </button>
+              ))}
+            </div>
+          </div>
+          {timelineEvents.filter((e) => timelineFilter === "all" || e.kind === timelineFilter).length === 0 ? (
+            <div style={{ color: "var(--muted)", fontSize: "0.82rem" }}>
+              No timeline sightings recorded for this filter yet.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280, overflowY: "auto" }}>
+              {timelineEvents
+                .filter((e) => timelineFilter === "all" || e.kind === timelineFilter)
+                .map((ev, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 10,
+                      padding: "8px 10px",
+                      background: "#10161E",
+                      border: "1px solid #263443",
+                      borderRadius: 4,
+                    }}
+                  >
+                    {ev.crop_path && (
+                      <img
+                        src={storageUrl(ev.crop_path)}
+                        alt={ev.title}
+                        loading="lazy"
+                        style={{ width: 38, height: 38, objectFit: "cover", borderRadius: 4, flexShrink: 0 }}
+                      />
+                    )}
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: "0.82rem", fontWeight: 600, color: "#E6EDF3" }}>
+                        {ev.investigation_id ? (
+                          <Link to={`/investigations/${ev.investigation_id}`} style={{ color: "#00C8FF", textDecoration: "none" }}>
+                            {ev.title}
+                          </Link>
+                        ) : (
+                          ev.title
+                        )}
+                      </div>
+                      <div className="mono" style={{ fontSize: "0.7rem", color: "#8A9BB0", marginTop: 2 }}>
+                        {ev.subtitle}
+                        {typeof ev.similarity === "number" ? ` · ${(ev.similarity * 100).toFixed(1)}%` : ""}
+                      </div>
+                    </div>
+                    <div className="mono" style={{ fontSize: "0.68rem", color: "#8A9BB0", flexShrink: 0 }}>
+                      {new Date(ev.timestamp).toLocaleString()}
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
 
         <RelationshipGraph
           centerName={person.name ?? "Subject"}

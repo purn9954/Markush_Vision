@@ -318,13 +318,29 @@ impl CctvManager {
                         .flatten()
                         .unwrap_or_else(|| "Unnamed Subject".to_string());
 
+                        let snap_url = format!("/api/v1/cameras/{}/snapshot", cam.id);
+                        let _ = sqlx::query(
+                            r#"
+                            INSERT INTO cctv_sightings (user_id, camera_id, camera_name, person_id, similarity, snapshot_url)
+                            VALUES ($1, $2, $3, $4, $5, $6)
+                            "#,
+                        )
+                        .bind(cam.user_id)
+                        .bind(cam.id)
+                        .bind(&cam.name)
+                        .bind(m.person_id)
+                        .bind(m.similarity)
+                        .bind(&snap_url)
+                        .execute(self.pg.pool())
+                        .await;
+
                         let _ = self.event_tx.send(AppEvent::CctvAlert {
                             camera_id: cam.id,
                             camera_name: cam.name.clone(),
                             person_id: m.person_id,
                             matched_person: person_name,
                             similarity: m.similarity,
-                            snapshot_url: format!("/api/v1/cameras/{}/snapshot", cam.id),
+                            snapshot_url: snap_url,
                             timestamp: Utc::now(),
                         });
                         break;

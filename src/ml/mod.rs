@@ -1,4 +1,5 @@
 pub mod aligner;
+pub mod body_reid;
 pub mod detector;
 pub mod embedder;
 pub mod exif;
@@ -13,6 +14,7 @@ use image::DynamicImage;
 
 use crate::error::{AppError, AppResult};
 use aligner::{align_face_112, crop_face_jpeg};
+use body_reid::BodyReidEmbedder;
 use detector::{DetectConfig, ScrfdDetector};
 use embedder::{cosine_similarity, ArcFaceEmbedder};
 use person_detector::{associate_face_to_person, PersonBox, YoloPersonDetector};
@@ -25,6 +27,7 @@ pub struct ExtractedFace {
     pub person_bbox: Option<[f32; 4]>,
     pub confidence: f32,
     pub embedding: Vec<f32>,
+    pub body_embedding: Option<Vec<f32>>,
     pub crop_jpeg: Vec<u8>,
     pub quality_score: f32,
     pub blur_score: f32,
@@ -47,6 +50,7 @@ pub struct FacePipeline {
     embedder: Arc<ArcFaceEmbedder>,
     restorer: Option<Arc<GfpganRestorer>>,
     person_detector: Option<Arc<YoloPersonDetector>>,
+    body_reid: Option<Arc<BodyReidEmbedder>>,
     model_version: String,
 }
 
@@ -78,8 +82,12 @@ impl FacePipeline {
         let yolo_path = std::env::var("PERSON_DETECTOR_MODEL_PATH")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| models_dir.join("yolov8n.onnx"));
+        let body_reid_path = std::env::var("BODY_REID_MODEL_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| models_dir.join("osnet_x0_25_msmt17.onnx"));
         let restorer = GfpganRestorer::try_load(&env, &gfpgan_path).map(Arc::new);
         let person_detector = YoloPersonDetector::try_load(&env, &yolo_path).map(Arc::new);
+        let body_reid = BodyReidEmbedder::try_load(&env, &body_reid_path).map(Arc::new);
         let model_version = embedder_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -91,6 +99,7 @@ impl FacePipeline {
             embedder: Arc::new(embedder),
             restorer,
             person_detector,
+            body_reid,
             model_version,
         })
     }
@@ -209,7 +218,8 @@ impl FacePipeline {
                                 self.embedder.embed_with_tta(&[(&restored, false)], false)
                             {
                                 if let Some(restored_emb) = res_embs.pop() {
-                                    if cosine_similarity(&embeddings[idx], &restored_emb) >= 0.45 {
+                                    let min_drift_sim = if qual.blur_score < 20.0 { 0.55 } else { 0.45 };
+                                    if cosine_similarity(&embeddings[idx], &restored_emb) >= min_drift_sim {
                                         embeddings[idx] = restored_emb;
                                     }
                                 }
@@ -224,11 +234,20 @@ impl FacePipeline {
         for ((det, person_bbox, _, qual, crop_jpeg), embedding) in
             prepared.into_iter().zip(embeddings)
         {
+            let body_embedding = if !opts.is_live_mode {
+                match (&self.body_reid, person_bbox) {
+                    (Some(reid), Some(pb)) => reid.embed_person_crop(img, &pb).ok(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             results.push(ExtractedFace {
                 bbox: det.bbox,
                 person_bbox,
                 confidence: det.confidence,
                 embedding,
+                body_embedding,
                 crop_jpeg,
                 quality_score: qual.overall_score,
                 blur_score: qual.blur_score,
@@ -253,7 +272,7 @@ impl FacePipeline {
         let rgb = img
             .resize_exact(112, 112, image::imageops::FilterType::CatmullRom)
             .to_rgb8();
-        let is_blurry = quality::laplacian_variance(&rgb) < 45.0;
+        let is_blurry = quality::laplacian_variance(&rgb) < quality::BLUR_THRESHOLD;
         let mut embs = self.embedder.embed_with_tta(&[(&rgb, is_blurry)], false)?;
         embs.pop()
             .ok_or_else(|| AppError::Ml("Failed to compute face embedding".to_string()))
